@@ -3,6 +3,7 @@
 #include <ctype.h>
 
 const char *TEMP_SUFFIX = ".3dstmp";
+const char *BACKUP_SUFFIX = ".3dsbak";
 
 std::string normalizeRemotePath(const std::string &path, bool leadingSlash)
 {
@@ -23,13 +24,23 @@ std::string normalizeRemotePath(const std::string &path, bool leadingSlash)
     return out;
 }
 
-bool isTempTransferName(const std::string &path)
+static bool hasSuffix(const std::string &path, const char *suffix)
 {
     size_t suffixLen = 0;
-    while (TEMP_SUFFIX[suffixLen] != '\0')
+    while (suffix[suffixLen] != '\0')
         suffixLen++;
     return path.size() > suffixLen &&
-           path.compare(path.size() - suffixLen, suffixLen, TEMP_SUFFIX) == 0;
+           path.compare(path.size() - suffixLen, suffixLen, suffix) == 0;
+}
+
+bool isTempTransferName(const std::string &path)
+{
+    return hasSuffix(path, TEMP_SUFFIX);
+}
+
+bool isTransferLeftover(const std::string &path)
+{
+    return hasSuffix(path, TEMP_SUFFIX) || hasSuffix(path, BACKUP_SUFFIX);
 }
 
 bool isSafeRelativePath(const std::string &relPath)

@@ -365,7 +365,7 @@ bool FtpRemote::_listDir(const std::string &dirPath, const std::string &prefix,
         std::string childRel = prefix + "/" + fileName;
 
         // Skip our own interrupted transfers.
-        if (isTempTransferName(childRel))
+        if (isTransferLeftover(childRel))
             continue;
         if (!filter.matches(childRel))
         {
@@ -423,6 +423,7 @@ bool FtpRemote::download(const RemoteFileInfo &file, const std::string &localPat
         return false;
     }
     DownloadCheck check;
+    check.expectedSize = file.size;
     check.received = _curl.downloadedBytes();
     return finishDownload(fp, tmpPath, localPath, check);
 }

@@ -3,6 +3,7 @@
 #include "../utils/debug.h"
 #include "../utils/fsutil.h"
 #include "../utils/json.h"
+#include "../utils/pathutil.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -57,6 +58,19 @@ static size_t objectEnd(const std::string &json, size_t pos)
 // ---------------------------------------------------------------------------
 bool Manifest::load()
 {
+    // save() swaps through replaceLocalFile(): a run cut off between parking
+    // the old manifest and moving the new one in leaves only the backup.
+    // Without this every file would look unseen on the next run.
+    std::string bakPath = _path + BACKUP_SUFFIX;
+    FILE *probe = fopen(_path.c_str(), "r");
+    if (probe)
+        fclose(probe);
+    else if (rename(bakPath.c_str(), _path.c_str()) == 0)
+        printf("Recovered the sync state from a save\n"
+               "that was cut short.\n");
+    else
+        debugErrno("no manifest backup either", bakPath);
+
     FILE *fp = fopen(_path.c_str(), "r");
     if (!fp)
     {

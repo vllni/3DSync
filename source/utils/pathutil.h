@@ -6,6 +6,9 @@
 // Suffix used for a transfer that is still in flight, locally and remotely.
 extern const char *TEMP_SUFFIX;
 
+// Suffix replaceLocalFile() parks the previous version of a file under.
+extern const char *BACKUP_SUFFIX;
+
 // Clean a remote path: '\' becomes '/', repeated separators collapse, and
 // leading and trailing separators are removed.  With leadingSlash a non-empty
 // result is prefixed with '/' — Dropbox and WebDAV want "/a/b" where SMB and
@@ -14,6 +17,12 @@ std::string normalizeRemotePath(const std::string &path, bool leadingSlash = fal
 
 // True if the path names one of our in-flight transfers, which listings skip.
 bool isTempTransferName(const std::string &path);
+
+// True for either kind of leftover 3DSync makes: an in-flight transfer
+// (.3dstmp) or a parked previous version (.3dsbak).  Remote listings skip
+// both: a .3dsbak arriving from a remote would be taken on the 3DS for one of
+// its own backups, restored over a deleted save or block the next swap.
+bool isTransferLeftover(const std::string &path);
 
 // True if a relative path from a remote listing ("/Game/001.sav") is safe to
 // append to a local folder: it starts with '/', and has no empty, "." or ".."

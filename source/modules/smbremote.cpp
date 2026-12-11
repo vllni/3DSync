@@ -259,7 +259,7 @@ bool SmbRemote::_listInto(const std::string &dirPath, const std::string &prefix,
         else if (ent->st.smb2_type == SMB2_TYPE_FILE)
         {
             // Skip our own interrupted transfers.
-            if (isTempTransferName(childRel))
+            if (isTransferLeftover(childRel))
                 continue;
 
             RemoteFileInfo info;
@@ -376,6 +376,7 @@ bool SmbRemote::_download(const RemoteFileInfo &file, const std::string &localPa
         return false;
     }
     DownloadCheck check;
+    check.expectedSize = file.size;
     check.received = (long long)offset;
     return finishDownload(fp, tmpPath, localPath, check);
 }

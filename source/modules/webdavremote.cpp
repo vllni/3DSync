@@ -297,7 +297,7 @@ bool WebDavRemote::_listDepthOne(const std::string &root, const std::string &pre
             continue;
         }
 
-        if (isTempTransferName(childRel))
+        if (isTransferLeftover(childRel))
             continue;
 
         RemoteFileInfo info;
@@ -326,7 +326,7 @@ bool WebDavRemote::list(const std::string &root, const ExtensionFilter &filter,
                     _collections.insert(normalizeRemotePath(root + entry.relPath));
                     continue;
                 }
-                if (isTempTransferName(entry.relPath))
+                if (isTransferLeftover(entry.relPath))
                     continue;
 
                 RemoteFileInfo info;
@@ -378,6 +378,7 @@ bool WebDavRemote::download(const RemoteFileInfo &file, const std::string &local
         return false;
     }
     DownloadCheck check;
+    check.expectedSize = file.size;
     check.received = _curl.downloadedBytes();
     return finishDownload(fp, tmpPath, localPath, check);
 }

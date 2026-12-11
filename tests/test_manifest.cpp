@@ -363,3 +363,19 @@ TEST(manifest, a_removal_counts_as_a_change)
     CHECK(manifest.saveIfChanged());
     CHECK(file.readRaw().find("drive|/x") == std::string::npos);
 }
+
+TEST(manifest, a_save_cut_short_is_recovered_from_its_backup)
+{
+    ManifestFile file;
+    {
+        Manifest manifest(file.path());
+        manifest.set("drive|/x", makeEntry(1, 1, "t", "i"));
+        CHECK(manifest.save());
+    }
+    // Power lost between parking the manifest and moving the new one in.
+    CHECK(rename(file.path().c_str(), (file.path() + ".3dsbak").c_str()) == 0);
+    Manifest manifest(file.path());
+    CHECK(manifest.load());
+    CHECK(manifest.has("drive|/x"));
+    CHECK(fopen((file.path() + ".3dsbak").c_str(), "r") == NULL);
+}

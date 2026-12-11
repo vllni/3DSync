@@ -78,3 +78,12 @@ TEST(path, refuses_paths_that_could_leave_the_folder)
     CHECK(!isSafeRelativePath(std::string("/a\0b", 4)));
     CHECK(!isSafeRelativePath("/a\nb"));
 }
+
+TEST(path, both_kinds_of_leftover_are_recognised)
+{
+    CHECK(isTransferLeftover("/a.sav.3dstmp"));
+    CHECK(isTransferLeftover("/a.sav.3dsbak"));
+    CHECK(!isTransferLeftover("/a.sav"));
+    CHECK(!isTransferLeftover(".3dsbak"));
+    CHECK(!isTempTransferName("/a.sav.3dsbak"));
+}

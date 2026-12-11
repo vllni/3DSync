@@ -191,3 +191,62 @@ TEST(fsutil, a_missing_folder_lists_nothing)
     TempDir dir;
     CHECK_EQ(listLocalFiles(dir.path() + "/nope", true).size(), (size_t)0);
 }
+
+TEST(fsutil, a_backup_alone_is_stale_and_not_restored)
+{
+    TempDir dir;
+    // Its save was deleted since; no swap is in flight.  Bringing it back
+    // would push an old version to every remote.
+    dir.write("/a.sav.3dsbak", "old");
+    CHECK(listLocalFiles(dir.path(), true).empty());
+    CHECK(!dir.exists("/a.sav"));
+    CHECK(dir.exists("/a.sav.3dsbak"));
+}
+
+TEST(fsutil, a_backup_beside_a_comparison_copy_is_restored)
+{
+    TempDir dir;
+    // A conflict's comparison copy was being moved into place.
+    dir.write("/a.sav.3dsbak", "last good");
+    dir.write("/a.sav.compare1.3dstmp", "remote");
+    std::vector<std::string> files = listLocalFiles(dir.path(), true);
+    CHECK_EQ(files.size(), (size_t)1);
+    CHECK_STR_EQ(dir.read("/a.sav"), "last good");
+}
+
+TEST(fsutil, a_parked_temp_file_is_never_restored)
+{
+    TempDir dir;
+    dir.write("/a.sav.compare1.3dstmp.3dsbak", "x");
+    dir.write("/a.sav.compare1.3dstmp.3dstmp", "y");
+    CHECK(listLocalFiles(dir.path(), true).empty());
+    CHECK(!dir.exists("/a.sav.compare1.3dstmp"));
+}
+
+TEST(fsutil, a_stale_backup_does_not_block_the_next_swap)
+{
+    TempDir dir;
+    // A swap that finished but could not remove its backup.  On FAT the
+    // backup would make every later rename onto it fail.
+    dir.write("/a.sav", "current");
+    dir.write("/a.sav.3dsbak", "stale");
+    dir.write("/a.sav.3dstmp", "new");
+    CHECK(replaceLocalFile(dir.path() + "/a.sav.3dstmp", dir.path() + "/a.sav"));
+    CHECK_STR_EQ(dir.read("/a.sav"), "new");
+    CHECK(!dir.exists("/a.sav.3dsbak"));
+}
+
+TEST(fsutil, a_download_shorter_than_listed_keeps_the_old_file)
+{
+    TempDir dir;
+    dir.write("/a.sav", "old");
+    std::string tmp;
+    FILE *fp = tempWith(dir, "/a.sav", "ne", tmp);
+
+    DownloadCheck check;
+    check.received = 2;     // all of it reached the card...
+    check.expectedSize = 4; // ...but the server stopped early
+    CHECK(!finishDownload(fp, tmp, dir.path() + "/a.sav", check));
+    CHECK_STR_EQ(dir.read("/a.sav"), "old");
+    CHECK(!dir.exists("/a.sav.3dstmp"));
+}

@@ -871,8 +871,12 @@ static void runSync(const INIReader &reader, const std::vector<bool> &selected, 
     syncAllEntries(connected, syncEntries, manifest, summary, ui, review);
 
     if (!manifest.saveIfChanged())
-        printf(CONSOLE_RED "Sync state could not be saved — the next run will\n"
-               "re-examine every file.\n" CONSOLE_RESET);
+    {
+        // What an earlier per-entry save wrote is still there.
+        printf(CONSOLE_RED "Sync state could not be saved; the\n"
+               "next run re-examines what changed.\n" CONSOLE_RESET);
+        summary.problems.push_back("sync state (not saved)");
+    }
 
     printf("\n--- Sync Summary ---\n");
     for (auto &line : summaryLines(summary))
