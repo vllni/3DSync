@@ -27,6 +27,13 @@ namespace frontend
 bool init();
 void exit();
 
+// When the app was started by 3dslink, mirror everything printed to the
+// host's `3dslink -s` as well, so a run can be read and kept on the computer.
+// Call after socInit(); disconnectHostLog() before socExit().  Nothing happens
+// when the app was launched any other way, or the host is not listening.
+void connectHostLog();
+void disconnectHostLog();
+
 // What the idle screen says about the configuration, every path selected.
 // fileFilter is PathFilters::describe(): "all files", ".sav .bin" or "per path".
 // configIssueCount: problems found in 3DSync.ini, for the menu's header.

@@ -1,0 +1,189 @@
+# The devcontainer, Azahar running the latest build of 3DSync, and the test
+# servers of testinfra/, on one private network.
+#
+# Azahar's RPC server (UDP 45987) is unauthenticated: whoever reaches it
+# controls the emulator.  So nothing here publishes a port or uses the host
+# network, and the "emu" network is internal — no route out, and only the
+# containers of this project on it.  The devcontainer is also on "default",
+# for the internet; Azahar and the servers are not.
+#
+# testinfra/compose.yaml runs the same servers on the host network instead,
+# for a real 3DS on the LAN.  The two can run at the same time.  Ports are the
+# same as there, so its README's test matrix applies with the addresses below.
+#
+#   172.31.58.10  azahar           RPC 45987/udp
+#   172.31.58.20  smb              1445
+#   172.31.58.21  ftp              2121, passive 30000-30009
+#   172.31.58.22  ftps-implicit    2990, passive 30010-30019
+#   172.31.58.23  ftp-plain        2122, passive 30020-30029
+#   172.31.58.24  ftp-anon         2123, passive 30030-30039
+#   172.31.58.25  ftp-anon-stock   2124, passive 30040-30049
+#   172.31.58.26  webdav           8080, 8443
+#
+# Fixed addresses rather than service names: vsftpd hands its own address
+# out in PASV replies, and the servers put it in their certificates.
+
+x-test-env: &test-env
+  TEST_USER: 3dsync
+  TEST_PASSWORD: 3dsync
+
+x-ftp: &ftp
+  image: localhost/3dsync-test-ftp
+  depends_on: [ftp]
+  volumes:
+    - /srv/ftp
+  restart: unless-stopped
+
+services:
+  dev:
+    build:
+      context: ..
+      dockerfile: docker/3dsync-devcontainer.Dockerfile
+    command: sleep infinity
+    # SELinux would deny the workspace bind mount; the Dev Containers
+    # extension sets the same option when it runs a single container on podman.
+    security_opt: [label=disable]
+    environment:
+      # Claude Code keeps sessions, memory and settings in ~/.claude and its
+      # login in ~/.claude.json.  With CLAUDE_CONFIG_DIR set, both live in
+      # that directory, so one named volume carries them across rebuilds.
+      CLAUDE_CONFIG_DIR: /root/.claude
+    volumes:
+      - ..:/workspaces/3DSync:cached
+      - claude-config:/root/.claude
+    networks:
+      default: {}
+      emu: {}
+
+  # Keeps the newest output/…/3DSync.3dsx running; see testinfra/emulator/run.sh.
+  # The emulated SD card is testinfra/emulator/sdmc/ in the workspace.
+  azahar:
+    image: ghcr.io/michvllni/mcp-azahar:0.1.1@sha256:17f283a0083966f4eef5eb0de016d52f2e5e16b1a1cbc203b56d792d1d3f845a
+    # Root, so it can write the SD card files the devcontainer (root) creates.
+    user: "0:0"
+    init: true
+    entrypoint: ["/bin/sh", "/work/testinfra/emulator/run.sh"]
+    command: []
+    working_dir: /tmp
+    security_opt: [label=disable]
+    environment:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    volumes:
+      - ..:/work:ro
+      - ../testinfra/emulator/sdmc:/sdmc
+    networks:
+      emu:
+        ipv4_address: 172.31.58.10
+    restart: unless-stopped
+
+  smb:
+    build: ../testinfra/smb
+    image: localhost/3dsync-test-smb
+    environment:
+      <<: *test-env
+      SMB_PORT: 1445
+    volumes:
+      - /srv/smb
+    networks:
+      emu:
+        ipv4_address: 172.31.58.20
+    restart: unless-stopped
+
+  ftp:
+    build: ../testinfra/ftp
+    image: localhost/3dsync-test-ftp
+    environment:
+      <<: *test-env
+      HOST_IP: 172.31.58.21
+      FTP_MODE: explicit
+      FTP_LISTEN_PORT: 2121
+      PASV_MIN: 30000
+      PASV_MAX: 30009
+    volumes:
+      - /srv/ftp
+    networks:
+      emu:
+        ipv4_address: 172.31.58.21
+    restart: unless-stopped
+
+  ftps-implicit:
+    <<: *ftp
+    environment:
+      <<: *test-env
+      HOST_IP: 172.31.58.22
+      FTP_MODE: implicit
+      FTP_LISTEN_PORT: 2990
+      PASV_MIN: 30010
+      PASV_MAX: 30019
+    networks:
+      emu:
+        ipv4_address: 172.31.58.22
+
+  ftp-plain:
+    <<: *ftp
+    environment:
+      <<: *test-env
+      HOST_IP: 172.31.58.23
+      FTP_MODE: plain
+      FTP_LISTEN_PORT: 2122
+      PASV_MIN: 30020
+      PASV_MAX: 30029
+    networks:
+      emu:
+        ipv4_address: 172.31.58.23
+
+  ftp-anon:
+    <<: *ftp
+    environment:
+      <<: *test-env
+      HOST_IP: 172.31.58.24
+      FTP_MODE: explicit
+      FTP_ANONYMOUS: "yes"
+      FTP_LISTEN_PORT: 2123
+      PASV_MIN: 30030
+      PASV_MAX: 30039
+    networks:
+      emu:
+        ipv4_address: 172.31.58.24
+
+  ftp-anon-stock:
+    <<: *ftp
+    environment:
+      <<: *test-env
+      HOST_IP: 172.31.58.25
+      FTP_MODE: explicit
+      FTP_ANONYMOUS: "yes"
+      FTP_ANON_SSL: "no"
+      FTP_LISTEN_PORT: 2124
+      PASV_MIN: 30040
+      PASV_MAX: 30049
+    networks:
+      emu:
+        ipv4_address: 172.31.58.25
+
+  webdav:
+    build: ../testinfra/webdav
+    image: localhost/3dsync-test-webdav
+    environment:
+      <<: *test-env
+      HOST_IP: 172.31.58.26
+      WEBDAV_HTTP_PORT: 8080
+      WEBDAV_HTTPS_PORT: 8443
+    volumes:
+      - /srv/webdav
+    networks:
+      emu:
+        ipv4_address: 172.31.58.26
+    restart: unless-stopped
+
+volumes:
+  claude-config: {}
+
+networks:
+  # podman-compose needs "default" declared once a service names it.
+  default: {}
+  emu:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.58.0/24

@@ -25,6 +25,12 @@ self-signed one is its own CA), or `VerifyTLS=false`. Without any of them the
 remote stops with "the server's certificate could not be verified" and shows
 the `PinnedKey=` line to add — see "Server certificates" below.
 
+The devcontainer starts the same servers a second time, on a private network
+with Azahar instead of the LAN (`.devcontainer/compose.yaml`, with
+`emulator/` here; AGENTS.md, "Running in Azahar"). Its addresses are
+`172.31.58.20`–`.26`, on the ports below, so every case here applies with
+those in place of `HOST_IP`.
+
 ## Starting
 
 ```sh

@@ -1,8 +1,9 @@
 {
     "name": "3DSync - 3DS Homebrew",
-    "build": {
-        "dockerfile": "../docker/3dsync-devcontainer.Dockerfile"
-    },
+    "dockerComposeFile": "compose.yaml",
+    "service": "dev",
+    "workspaceFolder": "/workspaces/3DSync",
+    "shutdownAction": "stopCompose",
     "remoteEnv": {
         "DEVKITPRO": "/opt/devkitpro",
         "DEVKITARM": "/opt/devkitpro/devkitARM",

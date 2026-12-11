@@ -20,3 +20,7 @@ _site/
 worker/.wrangler/
 worker/node_modules/
 worker/.dev.vars
+
+# The emulated SD card of the devcontainer's Azahar
+testinfra/emulator/sdmc/*
+!testinfra/emulator/sdmc/.gitkeep
