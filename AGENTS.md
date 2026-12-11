@@ -66,6 +66,12 @@ tools/make_font.py  Generates source/ui/fontdata.cpp from Inter + JetBrains Mono
 tests/              Host unit tests (see "Tests"), and preview.cpp
 testinfra/          Compose stack of SMB, FTP and WebDAV servers to sync a
                     real 3DS against; its README has the settings per case
+  emulator/         Azahar in the devcontainer: run.sh (the azahar service's
+                    entrypoint), attach.sh, the template 3DSync.ini, and
+                    sdmc/, the emulated SD card (gitignored)
+.devcontainer/      devcontainer.json + compose.yaml: the dev container,
+                    Azahar and the test servers on one internal network
+.mcp.json           The azahar MCP server (mcp-azahar serve) for Claude Code
 docs/               Configurator static site
   index.html        Three-step stepper UI (auth → paths → download)
   static/js/index.js  All UI logic (PKCE OAuth, the steps, the import button)
@@ -122,6 +128,19 @@ make && 3dslink -s -a <3ds-ip> output/3ds-arm/3ds/3DSync/3DSync.3dsx
 ```
 
 The app starts at once, without the SD card leaving the console. With `-s`, `frontend::connectHostLog()` (called right after `socInit()`) connects back to the computer and `logWrite()` sends every byte printed there as well as to the screen and the debug capture — so a run, debug or not, can be read and kept on the computer. Lines printed before `socInit()` are not sent. The socket is non-blocking because the UI thread takes `g_logLock` to draw: what a slow host cannot take is dropped and counted, a dead connection is closed, and `disconnectHostLog()` reports either through `debugf()`. Launched any other way, `__3dslink_host` is 0 and none of this runs.
+
+### Running in Azahar (devcontainer)
+
+The devcontainer is a compose project (`.devcontainer/compose.yaml`): the `dev` container, an `azahar` container, and the `testinfra/` servers again, on an **internal** network `emu` with fixed addresses (`172.31.58.x`, listed at the top of the file). Azahar needs a newer glibc than devkitPro's Debian 12 image, so it runs in the pinned `ghcr.io/michvllni/mcp-azahar` image; the dev image only copies the static `mcp-azahar` CLI out of it (same digest, in the Dockerfile — bump both together).
+
+- `testinfra/emulator/run.sh` keeps the newest `output/3ds-arm/3ds/3DSync/3DSync.3dsx` running: `make` is the whole deploy, and a quit app or `touch` on the `.3dsx` restarts it. On first start it seeds the emulated SD card (`testinfra/emulator/sdmc/`, gitignored, bind-mounted at `/sdmc` and passed as `launch --sdmc`) with `testinfra/emulator/3DSync.ini`, which points at the servers on `emu`.
+- `testinfra/emulator/attach.sh`, run once in the dev container after the first build, makes that emulator mcp-azahar's default session with the ELF's symbols. Then the CLI and the `azahar` server in `.mcp.json` drive it: `press Y`, `screenshot`, `wait-for frontend::g_shared.mode SCREEN_SAVE_LOG` (a sync has finished), `read-symbol`.
+- **Azahar's RPC port (UDP 45987) is unauthenticated.** Never publish it, put the `azahar` service on the host network, or make `emu` non-internal. Only `dev` is also on `default`, for the internet.
+- Sockets go through the host's TCP stack, so the hardware-only network problems (a close that resets, vsftpd's 426, a missing `close_notify`) do not show up in the emulator. It tests the app's logic and protocol handling; real hardware stays the test for socket and TLS shutdown.
+- mcp-azahar's `logs` reads `svcOutputDebugString`, which 3DSync does not write; read the run from a debug run's saved log under `sdmc/3ds/3DSync/logs/` instead.
+- **The SD card needs `--sdmc`.** `mcp-azahar launch` runs Azahar in portable mode in its session directory, so without it the app sees a fresh, empty SD card at `<session dir>/user/sdmc` (`mcp-azahar status` prints it), not the mount, and every relaunch moves that one aside. The symptom is "Can't load configuration" with the INI plainly in `sdmc/`. Mounting at `$HOME/.local/share/azahar-emu` does nothing: that path is for an Azahar that is not portable.
+- The image is amd64 only, and Azahar segfaults on shutdown (exit 139); neither affects a run.
+- Claude Code's state survives a rebuild: `dev` mounts the named volume `claude-config` at `/root/.claude` and sets `CLAUDE_CONFIG_DIR` to it, which moves `~/.claude.json` (the login) in there too. Removing the volume (`down -v`) logs Claude out and drops its sessions and memory.
 
 ### Version
 

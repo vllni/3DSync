@@ -14,3 +14,7 @@ output/
 
 # Host test build output
 tests/build/
+
+# The emulated SD card of the devcontainer's Azahar
+testinfra/emulator/sdmc/*
+!testinfra/emulator/sdmc/.gitkeep

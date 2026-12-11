@@ -47,6 +47,13 @@ RUN git clone https://github.com/sahlberg/libsmb2.git /tmp/libsmb2 \
     && install -Dm644 /tmp/libsmb2/COPYING /opt/licenses/libsmb2-COPYING \
     && rm -rf /tmp/libsmb2
 
+# mcp-azahar drives the Azahar emulator over its RPC port.  Only its CLI is
+# taken (a static Go binary): Azahar itself needs a newer glibc than this
+# Debian 12 base and runs in its own container (.devcontainer/compose.yaml,
+# which pins the same image).  Pinned by digest, like libsmb2 by commit.
+# 0.1.1 or later: testinfra/emulator/run.sh needs launch --sdmc.
+FROM ghcr.io/michvllni/mcp-azahar:0.1.1@sha256:17f283a0083966f4eef5eb0de016d52f2e5e16b1a1cbc203b56d792d1d3f845a AS mcp-azahar
+
 FROM docker.io/devkitpro/devkitarm:latest
 
 # Install 3DS development tools and required portlibs
@@ -73,3 +80,6 @@ COPY --from=tools-builder /usr/local/bin/makerom /usr/local/bin/makerom
 COPY --from=smb2-builder /opt/devkitpro/portlibs/3ds/include/smb2 /opt/devkitpro/portlibs/3ds/include/smb2
 COPY --from=smb2-builder /opt/devkitpro/portlibs/3ds/lib/libsmb2.a /opt/devkitpro/portlibs/3ds/lib/libsmb2.a
 COPY --from=smb2-builder /opt/licenses/libsmb2-COPYING /opt/licenses/libsmb2-COPYING
+
+COPY --from=mcp-azahar /usr/local/bin/mcp-azahar /usr/local/bin/mcp-azahar
+COPY --from=mcp-azahar /usr/share/doc/mcp-azahar/LICENSE /opt/licenses/mcp-azahar-LICENSE

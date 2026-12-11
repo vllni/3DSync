@@ -19,6 +19,12 @@ Everything except the anonymous servers uses user `3dsync`, password
 TLS certificates are self-signed and generated on first start; 3DSync does
 not verify peers, so they are accepted as they are.
 
+The devcontainer starts the same servers a second time, on a private network
+with Azahar instead of the LAN (`.devcontainer/compose.yaml`, with
+`emulator/` here; AGENTS.md, "Running in Azahar"). Its addresses are
+`172.31.58.20`–`.26`, on the ports below, so every case here applies with
+those in place of `HOST_IP`.
+
 ## Starting
 
 ```sh
