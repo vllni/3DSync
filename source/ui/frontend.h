@@ -2,6 +2,7 @@
 #define UI_FRONTEND_H
 
 #include <string>
+#include <vector>
 
 #include "../sync/syncengine.h"
 
@@ -33,8 +34,8 @@ void exit();
 void connectHostLog();
 void disconnectHostLog();
 
-// What the idle screen says about the configuration.  fileFilter is
-// PathFilters::describe(): "all files", ".sav .bin" or "per path".
+// What the idle screen says about the configuration, every path selected.
+// fileFilter is PathFilters::describe(): "all files", ".sav .bin" or "per path".
 // configIssueCount: problems found in 3DSync.ini, for the menu's header.
 void setMenuInfo(bool configLoaded, const std::string &remotes, int pathCount,
                  const std::string &fileFilter, int configIssueCount);
@@ -48,12 +49,22 @@ enum MenuChoice
 {
     MENU_EXIT,
     MENU_SYNC,
-    MENU_SYNC_DEBUG
+    MENU_SYNC_DEBUG,
+    MENU_PATHS,
+    MENU_REVIEW // B: decide everything first, then transfer unattended
 };
 
-// The idle screen: A syncs, Y syncs in debug mode, START exits.  Returns
-// MENU_EXIT when the system asks the app to close as well.
+// The idle screen: A syncs, Y syncs in debug mode, X (or tapping PATHS)
+// chooses paths, START exits.  Returns MENU_EXIT when the system asks the app
+// to close as well.
 MenuChoice waitForMenu();
+
+// The path picker, from the menu: one row per configured path (names as
+// INIReader keys them, locals the folders on the SD card), ticked where
+// selected is true.  B returns, with selected updated and the menu card
+// counting the ticks.  Runs on the main thread, like waitForMenu().
+void choosePaths(const std::vector<std::string> &names, const std::vector<std::string> &locals,
+                 std::vector<bool> &selected);
 
 // Run fn(arg) on the worker thread while this thread keeps the UI live, and
 // return once it has finished.  If the app is closed meanwhile, the run is
@@ -68,8 +79,17 @@ void setActivity(const std::string &provider, const std::string &entry);
 // The menu card's "last run" line.
 void setLastResult(const std::string &text, bool ok);
 
-// End of a debug run: true to save the captured log.
-bool askSaveDebugLog(unsigned kilobytes, bool trimmed);
+// End of a run: true to keep its log.
+bool askSaveLog(unsigned kilobytes);
+
+// A review-first sync, once everything is decided: true to start the
+// transfers.  START or B says no.
+bool askStartTransfers(int downloads, int uploads);
+
+// While on, a review-first sync's transfers run with nobody watching: the
+// console does not sleep when the lid is closed (which would drop Wi-Fi), and
+// the screens go dark instead until it opens.  Off restores both.
+void setUnattended(bool on);
 
 // SyncUi for one run.  Cancellation is START (or its touch button) on the UI
 // thread; conflicts are asked on the bottom screen.  "For all" (L) lives here

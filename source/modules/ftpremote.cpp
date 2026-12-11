@@ -6,6 +6,7 @@
 
 #include <3ds.h>
 
+#include "../sync/extfilter.h"
 #include "../utils/debug.h"
 #include "../utils/fsutil.h"
 #include "../utils/pathutil.h"
@@ -14,13 +15,14 @@
 
 FtpRemote::FtpRemote(const std::string &host, int port, const std::string &user,
                      const std::string &password, const std::string &basePath,
-                     FtpTlsMode tls, bool activeMode)
+                     FtpTlsMode tls, bool activeMode, const TlsTrust &trust)
     : _host(host), _port(port > 0 ? port : (tls == FTP_TLS_IMPLICIT ? 990 : 21)),
       _user(user), _password(password), _tls(tls), _tlsDropped(false), _activeMode(activeMode),
       _fatalError(false)
 {
     // Strip the separators so paths can be joined without doubling them.
     _basePath = normalizeRemotePath(basePath);
+    _curl.setTrust(trust);
 }
 
 std::string FtpRemote::manifestPrefix() const
@@ -109,6 +111,9 @@ int FtpRemote::_performWithRetry(FtpRequest request, FILE *uploadFile)
 
         switch (res)
         {
+        case CURLE_ABORTED_BY_CALLBACK: // see Curl::wasCancelled()
+            debugf("  stopped by START: %s\n", _curl.getURL().c_str());
+            return res;
         // Wrong credentials or no access to the tree — nothing else will work,
         // with one exception: see ftpShouldRetryWithoutTls().
         case CURLE_LOGIN_DENIED:
@@ -152,6 +157,11 @@ int FtpRemote::_performWithRetry(FtpRequest request, FILE *uploadFile)
             }
             debugf("  curl %d on %s, TLS %s\n", res, _curl.getURL().c_str(),
                    _tlsDropped ? "dropped" : "as configured");
+            _fatalError = true;
+            return res;
+        case CURLE_PEER_FAILED_VERIFICATION:
+        case CURLE_SSL_CACERT_BADFILE:
+            _curl.printCertificateHelp(displayName().c_str(), res, true);
             _fatalError = true;
             return res;
         case CURLE_USE_SSL_FAILED:
@@ -203,6 +213,11 @@ int FtpRemote::_performWithRetry(FtpRequest request, FILE *uploadFile)
             debugf("  curl %d on %s\n", res, _curl.getURL().c_str());
             if (attempt < 2)
             {
+                // A download that stalled part way has written what arrived;
+                // the retry starts the file again, on a new connection: the
+                // old one may be the one that went quiet.  reset() clears it.
+                _curl.rewindDownloadFile();
+                _curl.setFreshConnect(true);
                 svcSleepThread(2000000000LL);
                 continue;
             }
@@ -233,7 +248,7 @@ bool FtpRemote::connect()
         return true;
     }
 
-    printf("FTP: cannot reach %s\n", _host.c_str());
+    printf("%s: cannot reach %s\n", displayName().c_str(), _host.c_str());
     return false;
 }
 
@@ -246,6 +261,19 @@ std::string FtpRemote::ensureRoot(const std::string &remoteName)
     // Directories are created lazily on upload (CURLOPT_FTP_CREATE_MISSING_DIRS),
     // so nothing to do here beyond normalising the path.
     return root;
+}
+
+// A name-only listing, as connect() sends for Path=.  A refused one is
+// "not there" (FTP cannot tell a missing folder from a forbidden one, and
+// some servers refuse NLST of an empty folder); the caller then creates
+// nothing it would not have created anyway.
+std::string FtpRemote::findRoot(const std::string &remoteName)
+{
+    std::string root = ensureRoot(remoteName);
+    _prepare();
+    _curl.setURL(_urlFor(root + "/"));
+    _curl.setDirListOnly(true);
+    return _performWithRetry(FTP_REQUEST_LIST) == CURLE_OK ? root : "";
 }
 
 long FtpRemote::_onListEntry(const void *transferInfo, void *userdata, int remains)
@@ -269,7 +297,7 @@ long FtpRemote::_onListEntry(const void *transferInfo, void *userdata, int remai
     return CURL_CHUNK_BGN_FUNC_SKIP;
 }
 
-std::string FtpRemote::_tagFor(const std::string &path)
+std::string FtpRemote::_tagFor(const std::string &path, long long *sizeOut)
 {
     _prepare();
     _curl.setURL(_urlFor(path));
@@ -289,10 +317,13 @@ std::string FtpRemote::_tagFor(const std::string &path)
     if (size < 0 || mtime < 0)
         debugf("%s: server reported size=%lld mtime=%ld — the change tag will "
                "not be reliable\n", path.c_str(), (long long)size, mtime);
+    if (sizeOut)
+        *sizeOut = (long long)(size < 0 ? -1 : size);
     return sizeTimeTag((long long)(size < 0 ? -1 : size), (long long)mtime);
 }
 
 bool FtpRemote::_listDir(const std::string &dirPath, const std::string &prefix,
+                         const ExtensionFilter &filter,
                          std::map<std::string, RemoteFileInfo> &out)
 {
     ListingContext ctx;
@@ -326,6 +357,8 @@ bool FtpRemote::_listDir(const std::string &dirPath, const std::string &prefix,
     debugf("\"%s\": %d file(s), %d dir(s)\n", dirPath.c_str(), (int)ctx.files.size(),
            (int)ctx.dirs.size());
 
+    int filtered = 0;
+
     for (auto &fileName : ctx.files)
     {
         std::string childPath = dirPath.empty() ? fileName : dirPath + "/" + fileName;
@@ -334,27 +367,35 @@ bool FtpRemote::_listDir(const std::string &dirPath, const std::string &prefix,
         // Skip our own interrupted transfers.
         if (isTempTransferName(childRel))
             continue;
+        if (!filter.matches(childRel))
+        {
+            filtered++;
+            continue;
+        }
 
         RemoteFileInfo info;
         info.id = childPath;
         info.relPath = childRel;
-        info.tag = _tagFor(childPath);
+        info.tag = _tagFor(childPath, &info.size);
         out[childRel] = info;
     }
+    if (filtered > 0)
+        debugf("\"%s\": %d file(s) left out by the filter, not tagged\n", dirPath.c_str(),
+               filtered);
 
     for (auto &dirName : ctx.dirs)
     {
         std::string childPath = dirPath.empty() ? dirName : dirPath + "/" + dirName;
-        if (!_listDir(childPath, prefix + "/" + dirName, out))
+        if (!_listDir(childPath, prefix + "/" + dirName, filter, out))
             return false;
     }
     return true;
 }
 
-bool FtpRemote::list(const std::string &root,
+bool FtpRemote::list(const std::string &root, const ExtensionFilter &filter,
                      std::map<std::string, RemoteFileInfo> &out)
 {
-    return _listDir(root, "", out);
+    return _listDir(root, "", filter, out);
 }
 
 bool FtpRemote::download(const RemoteFileInfo &file, const std::string &localPath)
@@ -374,7 +415,8 @@ bool FtpRemote::download(const RemoteFileInfo &file, const std::string &localPat
 
     if (res != 0)
     {
-        printf("FTP: download failed for %s\n", file.id.c_str());
+        if (!Curl::wasCancelled(res)) // START: the engine says so
+            printf("FTP: download failed for %s\n", file.id.c_str());
         debugf("  curl %d for %s\n", res, _curl.getURL().c_str());
         debugFileBody("  partial download", tmpPath);
         remove(tmpPath.c_str());
@@ -437,7 +479,8 @@ bool FtpRemote::upload(const std::string &root, const std::string &relPath,
 
     if (res != 0)
     {
-        printf("FTP: upload failed for\n  %s\n", remotePath.c_str());
+        if (!Curl::wasCancelled(res)) // START: the engine says so
+            printf("FTP: upload failed for\n  %s\n", remotePath.c_str());
         if (res == CURLE_REMOTE_ACCESS_DENIED)
         {
             // A CWD or MKD on the way was refused.  Listing read the same 550

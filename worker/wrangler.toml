@@ -1,0 +1,30 @@
+# The site and the Universal-Updater store on Cloudflare Workers.
+#
+# Every file in _site (built by .github/workflows/pages.yml from docs/ and the
+# generated unistore/) is served by Cloudflare directly.  src/index.js runs
+# for /api/ (Google sign-in, src/google.js), "/" and addresses that match no
+# file; see there.
+#
+# Secrets, set in the dashboard (Settings -> Variables and Secrets, type
+# Secret; deploys keep secrets but drop plain variables not listed here):
+#   GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   3DSync's own OAuth client
+#   GOOGLE_APP_ID, GOOGLE_PICKER_KEY         project number and Picker key
+name = "3dsync"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+# 3dsync.vllni.dev is attached as a custom domain in the Cloudflare dashboard
+# (Workers & Pages -> 3dsync -> Settings -> Domains & Routes).  Deploys keep it
+# without it being listed here, which spares the deploy token the rights to
+# manage domains.  The *.workers.dev address stays on for checking a deploy.
+workers_dev = true
+
+[assets]
+directory = "../_site"
+binding = "ASSETS"
+# Never rewrite an address.  Every other mode redirects /configurator.html to
+# /configurator, and /configurator.html is the OAuth redirect URI registered
+# in our Google client, our Dropbox app and every client a user made
+# following the README, none of which we can change.
+html_handling = "none"
+not_found_handling = "none"
+run_worker_first = ["/", "/api/*"]

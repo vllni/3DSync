@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <string>
 #include <vector>
+#include <list>
 #include <map>
 #include <memory>
 #include <set>
@@ -28,6 +29,7 @@
 #include "utils/debug.h"
 #include "utils/configseal.h"
 #include "utils/fsutil.h"
+#include "utils/pathutil.h"
 #include "utils/secrets.h"
 #include "utils/timeutil.h"
 #include "version.h"
@@ -56,6 +58,11 @@ std::vector<std::string> recurse_dir(std::string basepath, std::string additiona
                     std::vector<std::string> sub = recurse_dir(basepath, childAdditional, true);
                     paths.insert(paths.end(), sub.begin(), sub.end());
                 }
+            }
+            else if (isTempTransferName(childAdditional))
+            {
+                // A transfer or comparison cut short; never a save to sync.
+                debugf("skipping %s, left from an earlier run\n", childFull.c_str());
             }
             else
             {
@@ -107,19 +114,6 @@ static bool parsePathKey(const std::string &key, SyncDirection &dir, bool &recur
     return false;
 }
 
-// For the idle screen, which must not walk the SD card to say how many.
-static int countSyncPaths(const INIReader &reader)
-{
-    int n = 0;
-    SyncDirection dir;
-    bool recursive;
-    std::string prefix;
-    for (auto &kv : reader.GetValues())
-        if (parsePathKey(kv.first, dir, recursive, prefix))
-            n++;
-    return n;
-}
-
 // The names of the configured sync paths ("saves"), lowercased as INIReader
 // keys them, for checking Only= without walking the SD card.
 static std::vector<std::string> configuredEntryNames(const INIReader &reader)
@@ -141,55 +135,82 @@ static PathFilters configuredFilters(const INIReader &reader)
     return parsePathFilters(reader.GetValues(), configuredEntryNames(reader));
 }
 
-static std::vector<SyncEntry> getConfiguredSyncPaths(const INIReader &reader)
+// A configured path: the entry a sync runs, before its files are found.
+struct ConfiguredPath
 {
-    std::vector<SyncEntry> entries;
-    std::map<std::string, std::string> values = reader.GetValues();
+    SyncEntry entry;
+    bool recursive;
+};
+
+// Every configured path, in the order a sync runs them, without walking the
+// SD card: the menu's path picker lists these, and runSync() looks for files
+// in the ones chosen there.
+static std::vector<ConfiguredPath> configuredPaths(const INIReader &reader)
+{
+    std::vector<ConfiguredPath> paths;
     PathFilters filters = configuredFilters(reader);
+    long long compareUpTo;
+    bool compare;
+    // Both report a bad value through configIssues().
+    parseCompareUpTo(reader.Get("sync", "compareupto", ""), compareUpTo);
+    parseCompareConflicts(reader.Get("sync", "compareconflicts", ""), compare);
+    if (!compare)
+        compareUpTo = 0; // a SyncEntry's "never"
 
-    for (auto &kv : values)
+    for (auto &kv : reader.GetValues())
     {
+        ConfiguredPath path;
         SyncDirection dir;
-        bool recursive;
         std::string prefix;
-        if (!parsePathKey(kv.first, dir, recursive, prefix))
+        if (!parsePathKey(kv.first, dir, path.recursive, prefix))
             continue;
-
-        SyncEntry entry;
-        entry.localBase = kv.second;
-        entry.remoteName = kv.first.substr(prefix.size());
-        entry.direction = dir;
-        entry.filter = filters.forEntry(entry.remoteName);
-        const ExtensionFilter &filter = entry.filter;
-        // Filtered here as well as in performSync(): a provider's
-        // legacyUpload() is handed this list and nothing else.
-        std::vector<std::string> found = recurse_dir(kv.second, "", recursive);
-        for (auto &f : found)
-            if (filter.matches(f))
-                entry.localFiles.push_back(f);
-        // An entry that found nothing locally is silently normal — the remote
-        // may hold everything — but it is also what a mistyped path looks like,
-        // or a filter that matches none of the files there.
-        debugf("entry %s -> %s: %d local file(s), %d left out by the filter, %s%s\n",
-               entry.localBase.c_str(), entry.remoteName.c_str(),
-               (int)entry.localFiles.size(), (int)(found.size() - entry.localFiles.size()),
-               recursive ? "recursive" : "shallow",
-               dir == SYNC_UPLOAD_ONLY ? ", upload only" : "");
-        entries.push_back(entry);
+        path.entry.localBase = kv.second;
+        // The name is also the remote folder, which a case-sensitive server
+        // (FTP, WebDAV) only finds spelled as the user wrote it (#71).
+        path.entry.name = kv.first.substr(prefix.size());
+        path.entry.remoteName = reader.GetSpelling(kv.first);
+        path.entry.direction = dir;
+        path.entry.filter = filters.forEntry(path.entry.name);
+        path.entry.compareUpTo = compareUpTo;
+        paths.push_back(path);
     }
-    return entries;
+    return paths;
+}
+
+static void findLocalFiles(ConfiguredPath &path)
+{
+    SyncEntry &entry = path.entry;
+    const ExtensionFilter &filter = entry.filter;
+    // Filtered here as well as in performSync(): a provider's legacyUpload()
+    // is handed this list and nothing else.
+    std::vector<std::string> found = recurse_dir(entry.localBase, "", path.recursive);
+    for (auto &f : found)
+        if (filter.matches(f))
+            entry.localFiles.push_back(f);
+    // An entry that found nothing locally is silently normal — the remote may
+    // hold everything — but it is also what a mistyped path looks like, or a
+    // filter that matches none of the files there.
+    debugf("entry %s -> %s: %d local file(s), %d left out by the filter, %s%s\n",
+           entry.localBase.c_str(), entry.remoteName.c_str(), (int)entry.localFiles.size(),
+           (int)(found.size() - entry.localFiles.size()),
+           path.recursive ? "recursive" : "shallow",
+           entry.direction == SYNC_UPLOAD_ONLY ? ", upload only" : "");
 }
 
 // ---------------------------------------------------------------------------
-// offerDebugLogSave  — end of a debug run: keep the transcript or drop it
+// offerLogSave  — end of a run: keep the transcript or drop it
 // ---------------------------------------------------------------------------
-// The whole point of debug mode is to produce something that can be attached
-// to a bug report, and a screen that has already scrolled is not that.  The
-// save is offered rather than done, because the transcript is a plaintext file
-// on a shared SD card and the run it came from listed every save path on the
-// console — asking is what makes writing it the user's decision.
+// A screen that has already scrolled is no bug report, and a run that went
+// wrong without debug mode is worth keeping too.  Every run is written to
+// "<name>.part" as it goes (debugLogStart(), redacted line by line), so
+// nothing is lost however long it runs, and a crash still leaves the log up
+// to that point.  Keeping it is offered rather than done, because the
+// transcript sits on a shared SD card and lists every save path on the
+// console: declined, the file is deleted.
 // ---------------------------------------------------------------------------
-static std::string debugLogPath()
+static std::string g_logPath; // where a kept log goes, named when the run starts
+
+static std::string logPath(bool debug)
 {
     time_t now = time(NULL);
     struct tm *lt = (now > 0) ? localtime(&now) : NULL;
@@ -200,34 +221,37 @@ static std::string debugLogPath()
     if (lt == NULL || strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", lt) == 0)
         snprintf(stamp, sizeof(stamp), "unknown-time");
 
-    return std::string("/3ds/3DSync/logs/debug-") + stamp + ".log";
+    return std::string("/3ds/3DSync/logs/") + (debug ? "debug-" : "sync-") + stamp + ".log";
 }
 
-static void offerDebugLogSave()
+static void offerLogSave()
 {
-    if (!debugEnabled() || debugLogSize() == 0)
+    if (debugLogSize() == 0)
+    {
+        debugLogReset();
         return;
+    }
 
     // The question itself is on the bottom screen; the log keeps a line so
     // the saved file and the screen agree about what was asked.
     unsigned kb = (unsigned)((debugLogSize() + 1023) / 1024);
-    printf("\n--- Debug log ---\n");
-    printf("%u KB captured%s.\n", kb,
-           debugLogDropped() > 0 ? ", middle of the run trimmed" : "");
+    printf("\n--- %s ---\n", debugEnabled() ? "Debug log" : "Log");
+    printf("%u KB captured.\n", kb);
+    if (debugLogFailed())
+        printf(CONSOLE_RED "Writing it to the SD card failed part\n"
+               "way; it ends early.\n" CONSOLE_RESET);
 
-    if (!frontend::askSaveDebugLog(kb, debugLogDropped() > 0))
+    if (!frontend::askSaveLog(kb))
     {
-        printf("Debug log discarded.\n");
+        debugLogReset();
+        printf("Log discarded.\n");
         return;
     }
-    std::string path = debugLogPath();
-    // The write itself prints, and the stdout hook would fold that into the
-    // very text being written; it is already snapshotted by then, so the
-    // file just ends a line or two before the screen does.
-    if (debugLogSave(path))
-        printf(CONSOLE_GREEN "Saved to\n  %s\n" CONSOLE_RESET, path.c_str());
+    // What is printed from here on is no longer captured.
+    if (debugLogKeep(g_logPath))
+        printf(CONSOLE_GREEN "Saved to\n  %s\n" CONSOLE_RESET, g_logPath.c_str());
     else
-        printf(CONSOLE_RED "Could not write\n  %s\n" CONSOLE_RESET, path.c_str());
+        printf(CONSOLE_RED "Could not write\n  %s\n" CONSOLE_RESET, g_logPath.c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -319,10 +343,98 @@ static bool connectRemote(const ActiveRemote &remote, SyncSummary &summary)
 // A remote that hits a fatal error is reported once and left out of the
 // entries after it; the others carry on.
 // ---------------------------------------------------------------------------
+// One entry of a review-first sync, between its two passes.  Kept in a
+// std::list: the plan points into the participants and their listings.
+struct PlannedEntry
+{
+    const SyncEntry *entry;
+    std::vector<Participant> participants;
+    EntryPlan plan;
+    // Drive's own one-way uploads, held back until the review is confirmed.
+    std::vector<std::pair<SyncProvider *, std::string> > legacy;
+};
+
+// ---------------------------------------------------------------------------
+// transferPlanned  — the second pass of a review-first sync
+// ---------------------------------------------------------------------------
+// Everything is decided by now.  The review lists every transfer in the log,
+// asks once whether to start, and then runs them with nobody watching: the
+// lid may be closed (frontend::setUnattended()), and START still stops it.
+// ---------------------------------------------------------------------------
+static void transferPlanned(std::list<PlannedEntry> &planned, std::vector<ActiveRemote> &remotes,
+                            Manifest &manifest, SyncSummary &summary, SyncUi &ui)
+{
+    int downloads = 0, uploads = 0;
+    printf("\n--- Review ---\n");
+    for (auto &pe : planned)
+    {
+        std::vector<std::string> lines = planLines(pe.plan);
+        PlanCounts counts = countPlan(pe.plan);
+        downloads += counts.downloads;
+        uploads += counts.uploads;
+        if (lines.empty() && pe.legacy.empty())
+            continue;
+        printf("[%s]\n", pe.entry->localBase.c_str());
+        for (auto &line : lines)
+            printf("%s\n", line.c_str());
+        for (auto &legacy : pe.legacy)
+        {
+            // Drive's own upload decides per file as it goes.
+            printf("  every file, uploaded\n    to %s\n", legacy.second.c_str());
+            uploads += (int)pe.entry->localFiles.size();
+        }
+    }
+    if (downloads == 0 && uploads == 0)
+    {
+        printf("Nothing to transfer.\n");
+        return;
+    }
+    printf("%d down, %d up.\n", downloads, uploads);
+
+    if (!frontend::askStartTransfers(downloads, uploads))
+    {
+        printf("Nothing was transferred.\n");
+        ui.requestCancel();
+        return;
+    }
+
+    frontend::setUnattended(true);
+    for (auto &pe : planned)
+    {
+        if (ui.cancelRequested())
+            break;
+        frontend::setActivity("", pe.entry->localBase);
+        printf("\nTransferring [%s]\n", pe.entry->localBase.c_str());
+        applyEntryPlan(pe.plan, manifest, summary, ui);
+        for (auto &legacy : pe.legacy)
+            if (!ui.cancelRequested() && !legacy.first->hasFatalError())
+                legacy.first->legacyUpload(pe.entry->localBase, pe.entry->remoteName,
+                                           pe.entry->localFiles, ui);
+        for (auto &r : remotes)
+            if (r.provider->hasFatalError())
+            {
+                bool known = false;
+                for (auto &p : summary.problems)
+                    known = known || p == r.name + " (stopped by an error)";
+                if (!known)
+                {
+                    printf(CONSOLE_RED "\n%s: aborted, remaining transfers skipped.\n"
+                           CONSOLE_RESET, r.name.c_str());
+                    summary.problems.push_back(r.name + " (stopped by an error)");
+                }
+            }
+    }
+    frontend::setUnattended(false);
+    if (ui.cancelRequested())
+        printf(CONSOLE_RED "\nSync cancelled by user.\n" CONSOLE_RESET);
+}
+
 static void syncAllEntries(std::vector<ActiveRemote> remotes,
                            const std::vector<SyncEntry> &entries, Manifest &manifest,
-                           SyncSummary &summary, SyncUi &ui)
+                           SyncSummary &summary, SyncUi &ui, bool review)
 {
+    std::list<PlannedEntry> planned;
+
     // Drops the remotes that failed, saying so once for each.
     auto dropFailed = [&]() {
         for (size_t i = 0; i < remotes.size();)
@@ -348,10 +460,12 @@ static void syncAllEntries(std::vector<ActiveRemote> remotes,
         std::vector<const ActiveRemote *> taking;
         for (auto &r : remotes)
         {
-            if (r.config.syncs(entry.remoteName))
+            if (r.config.takesPart(entry.name, uploadOnly))
                 taking.push_back(&r);
             else
-                debugf("%s: not in its Only=, leaves out %s\n", r.name.c_str(),
+                debugf("%s: %s, leaves out %s\n", r.name.c_str(),
+                       r.config.syncs(entry.name) ? "a source, never uploaded to"
+                                                  : "not in its Only=",
                        entry.remoteName.c_str());
         }
         if (taking.empty())
@@ -373,8 +487,18 @@ static void syncAllEntries(std::vector<ActiveRemote> remotes,
             // Providers that shipped their own one-way upload keep using it so
             // the remote layout their users already have does not change.
             bool readOnly = r->config.role == ROLE_SOURCE;
-            if (uploadOnly && !readOnly && r->provider->legacyUpload(entry.localBase, entry.remoteName,
-                                                        entry.localFiles, ui))
+            if (review && uploadOnly && !readOnly && r->provider->hasLegacyUpload(entry.remoteName))
+            {
+                if (planned.empty() || planned.back().entry != &entry)
+                {
+                    planned.emplace_back();
+                    planned.back().entry = &entry;
+                }
+                planned.back().legacy.push_back(std::make_pair(r->provider, r->name));
+                continue;
+            }
+            if (!review && uploadOnly && !readOnly &&
+                r->provider->legacyUpload(entry.localBase, entry.remoteName, entry.localFiles, ui))
                 continue;
             // A backup only ever receives and a source is never written to,
             // whatever the entry.
@@ -384,7 +508,20 @@ static void syncAllEntries(std::vector<ActiveRemote> remotes,
                             r->config.role == ROLE_BACKUP, readOnly));
         }
 
-        if (!participants.empty() && !syncEntry(participants, manifest, entry, summary, ui))
+        if (review)
+        {
+            if (planned.empty() || planned.back().entry != &entry)
+            {
+                planned.emplace_back();
+                planned.back().entry = &entry;
+            }
+            PlannedEntry &pe = planned.back();
+            pe.participants = participants;
+            if (!pe.participants.empty() &&
+                !planEntry(pe.participants, manifest, entry, pe.plan, summary, ui))
+                debugf("%s: stopped at the user's request\n", entry.remoteName.c_str());
+        }
+        else if (!participants.empty() && !syncEntry(participants, manifest, entry, summary, ui))
             debugf("%s: stopped at the user's request\n", entry.remoteName.c_str());
         dropFailed();
 
@@ -394,6 +531,8 @@ static void syncAllEntries(std::vector<ActiveRemote> remotes,
             break;
         }
     }
+    if (review && !ui.cancelRequested())
+        transferPlanned(planned, remotes, manifest, summary, ui);
 }
 
 // ---------------------------------------------------------------------------
@@ -493,7 +632,7 @@ static FtpTlsMode parseTlsMode(std::string value)
         return FTP_TLS_REQUIRE;
     if (value == "implicit")
         return FTP_TLS_IMPLICIT;
-    return FTP_TLS_TRY; // default: use TLS when the server offers it
+    return FTP_TLS_TRY; // RemoteConfig::ftpTls is checked, so this is "try"
 }
 
 // ---------------------------------------------------------------------------
@@ -572,9 +711,15 @@ static SyncProvider *makeProvider(const INIReader &reader, const RemoteConfig &r
                            reader.Get(s, "refreshtoken", ""), reader.Get(s, "path", ""),
                            reader.Get(s, "token", ""));
     case REMOTE_DRIVE:
-        return new GoogleDrive(reader.Get(s, "clientid", ""), reader.Get(s, "clientsecret", ""),
-                               reader.Get(s, "refreshtoken", ""),
-                               reader.Get(s, "folderid", ""), reader.Get(s, "token", ""));
+    {
+        // Without ClientSecret= it is 3DSync's own client, refreshed through
+        // the site (driveRefreshRequest()); Folder.<name>= picks a path's folder.
+        GoogleDrive *drive = new GoogleDrive(reader.Get(s, "clientid", ""), reader.Get(s, "clientsecret", ""),
+                                             reader.Get(s, "refreshtoken", ""),
+                                             reader.Get(s, "folderid", ""), reader.Get(s, "token", ""));
+        drive->setPathFolders(remote.driveFolders);
+        return drive;
+    }
     case REMOTE_SMB:
         return new SmbRemote(reader.Get(s, "server", ""), reader.Get(s, "share", ""),
                              reader.Get(s, "user", ""), reader.Get(s, "password", ""),
@@ -583,11 +728,11 @@ static SyncProvider *makeProvider(const INIReader &reader, const RemoteConfig &r
         return new FtpRemote(reader.Get(s, "host", ""), (int)reader.GetInteger(s, "port", 0),
                              reader.Get(s, "user", "anonymous"),
                              reader.Get(s, "password", ""), reader.Get(s, "path", ""),
-                             parseTlsMode(reader.Get(s, "tls", "try")),
-                             reader.Get(s, "mode", "passive") == "active");
+                             parseTlsMode(remote.ftpTls),
+                             reader.Get(s, "mode", "passive") == "active", remote.tls);
     case REMOTE_WEBDAV:
         return new WebDavRemote(reader.Get(s, "url", ""), reader.Get(s, "user", ""),
-                                reader.Get(s, "password", ""));
+                                reader.Get(s, "password", ""), remote.tls);
     }
     return NULL;
 }
@@ -628,6 +773,32 @@ static std::vector<ConfigIssue> configIssues(const INIReader &reader,
         issue.leftOut = false;
         issues.push_back(issue);
     }
+    long long compareUpTo;
+    if (!parseCompareUpTo(reader.Get("sync", "compareupto", ""), compareUpTo))
+    {
+        char line[48];
+        snprintf(line, sizeof(line), "  in KB, e.g. %lld. 0 is no limit;",
+                 COMPARE_UP_TO_DEFAULT_KB);
+        ConfigIssue issue;
+        issue.section = "sync";
+        issue.brief = "[Sync] CompareUpTo= is no number";
+        issue.lines = {"[Sync] CompareUpTo= must be a whole number,", line,
+                       "  until fixed, the default is used."};
+        issue.leftOut = false;
+        issues.push_back(issue);
+    }
+    bool compare;
+    if (!parseCompareConflicts(reader.Get("sync", "compareconflicts", ""), compare))
+    {
+        ConfigIssue issue;
+        issue.section = "sync";
+        issue.brief = "[Sync] CompareConflicts= unclear";
+        issue.lines = {"[Sync] CompareConflicts= must be true or",
+                       "  false. Until fixed, conflicts are",
+                       "  compared as by default."};
+        issue.leftOut = false;
+        issues.push_back(issue);
+    }
     return issues;
 }
 
@@ -646,7 +817,7 @@ static void printConfigIssues(const std::vector<ConfigIssue> &issues)
 // ---------------------------------------------------------------------------
 // runSync  — one full sync pass, on the frontend's worker thread
 // ---------------------------------------------------------------------------
-static void runSync(const INIReader &reader)
+static void runSync(const INIReader &reader, const std::vector<bool> &selected, bool review)
 {
     frontend::WorkerSyncUi ui;
 
@@ -673,11 +844,38 @@ static void runSync(const INIReader &reader)
         return;
     }
 
-    std::vector<SyncEntry> syncEntries = getConfiguredSyncPaths(reader);
-    if (syncEntries.empty())
+    std::vector<ConfiguredPath> paths = configuredPaths(reader);
+    if (paths.empty())
     {
         printf("No sync paths configured in 3DSync.ini\n");
         frontend::setLastResult("no sync paths configured", false);
+        return;
+    }
+
+    // Only the paths ticked on the menu: the others are not even walked.
+    std::vector<SyncEntry> syncEntries;
+    std::vector<std::string> unticked;
+    for (size_t i = 0; i < paths.size(); i++)
+    {
+        if (i < selected.size() && !selected[i])
+        {
+            unticked.push_back(paths[i].entry.remoteName);
+            continue;
+        }
+        findLocalFiles(paths[i]);
+        syncEntries.push_back(paths[i].entry);
+    }
+    if (!unticked.empty())
+    {
+        printf("Left out on the menu:\n");
+        for (auto &name : unticked)
+            printf("  %s\n", name.c_str());
+    }
+    if (syncEntries.empty())
+    {
+        printf("No sync path selected. Tap PATHS on\n");
+        printf("the menu (or press X) to choose.\n");
+        frontend::setLastResult("no path selected", false);
         return;
     }
 
@@ -697,12 +895,26 @@ static void runSync(const INIReader &reader)
     {
         if (ui.cancelRequested())
             break;
+        // A remote no chosen entry goes to is not connected: a login, or an
+        // SMB or FTP timeout, for a remote with nothing to do is time wasted.
+        bool used = false;
+        for (auto &entry : syncEntries)
+            used = used || config.takesPart(entry.name,
+                                            entry.direction == SYNC_UPLOAD_ONLY);
+        if (!used)
+        {
+            printf("\n=== %s ===\n", config.displayName().c_str());
+            printf("  No selected path syncs here; skipped.\n");
+            continue;
+        }
         providers.push_back(std::unique_ptr<SyncProvider>(makeProvider(reader, config)));
+        if (providers.back())
+            providers.back()->setDisplayName(config.displayName());
         ActiveRemote remote = {providers.back().get(), config, config.displayName()};
         if (remote.provider && connectRemote(remote, summary))
             connected.push_back(remote);
     }
-    syncAllEntries(connected, syncEntries, manifest, summary, ui);
+    syncAllEntries(connected, syncEntries, manifest, summary, ui, review);
 
     if (!manifest.save())
         printf(CONSOLE_RED "Sync state could not be saved — the next run will\n"
@@ -730,7 +942,7 @@ static void runSync(const INIReader &reader)
         frontend::setLastResult(summaryResult(summary), true);
     }
 
-    offerDebugLogSave();
+    offerLogSave();
 }
 
 // ---------------------------------------------------------------------------
@@ -767,16 +979,35 @@ static bool consoleSealKey(SealKey &key)
 
 static INIReader loadConfig()
 {
-    recoverConfigSeal(CONFIG_PATH);
     SealKey key;
     bool haveKey = consoleSealKey(key);
+    recoverConfigSeal(CONFIG_PATH, haveKey ? &key : NULL);
 
     {
         INIReader plain(CONFIG_PATH);
         bool wanted = plain.GetBoolean("Security", "SealCredentials", true);
         if (plain.ParseError() >= 0 && wanted && haveKey)
         {
-            int sealed = sealConfigFile(CONFIG_PATH, key, consoleRandom);
+            std::vector<std::string> skipped;
+            int sealed = sealConfigFile(CONFIG_PATH, key, consoleRandom, &skipped);
+            // A secret inih would read from several lines cannot be sealed
+            // without changing what it reads: it stays plain, and the user
+            // has to know, or "Sealed 2 credentials" reads as "all of them".
+            for (auto &field : skipped)
+            {
+                size_t eq = field.find('=');
+                std::string section = field.substr(0, eq), name = field.substr(eq + 1);
+                ConfigIssue issue;
+                issue.section = section;
+                issue.brief = "[" + section + "] " + name + "= not sealed";
+                issue.lines = {"A credential stays readable on the card:",
+                               "  [" + section + "] " + name + "=",
+                               "  It repeats, continues on the next line",
+                               "  or is too long. Write it once, on one",
+                               "  line, and start 3DSync again."};
+                issue.leftOut = false;
+                g_sealIssues.push_back(issue);
+            }
             if (sealed > 0)
                 printf(CONSOLE_GREEN "Sealed %d credential%s in 3DSync.ini to this\n"
                        "console." CONSOLE_RESET " The file no longer works on its own.\n\n",
@@ -812,11 +1043,20 @@ static INIReader loadConfig()
         ConfigIssue issue;
         issue.section = section;
         issue.brief = "[" + section + "] " + name + "= won't open";
-        issue.lines = {"A sealed value cannot be opened here:", "  [" + section + "] " + name,
-                       "  It was sealed on another console, or",
-                       "  this one was reset. Paste the plain",
-                       "  value back, or make a new file with",
-                       "  the configurator."};
+        if (haveKey)
+            issue.lines = {"A sealed value cannot be opened here:", "  [" + section + "] " + name,
+                           "  It was sealed on another console, or",
+                           "  this one was reset. Paste the plain",
+                           "  value back, or make a new file with",
+                           "  the configurator."};
+        else
+            // Not the file's fault: pasting the value back would only have it
+            // fail the same way next time.
+            issue.lines = {"A sealed value cannot be opened:", "  [" + section + "] " + name,
+                           "  This console's key could not be read",
+                           "  (CFG service). Restart the console; if",
+                           "  it persists, run a debug sync (Y) and",
+                           "  report the log."};
         issue.leftOut = false;
         g_sealIssues.push_back(issue);
     }
@@ -826,17 +1066,25 @@ static INIReader loadConfig()
 // ---------------------------------------------------------------------------
 // syncWorker  — what a menu choice runs, on the worker thread
 // ---------------------------------------------------------------------------
+struct SyncRequest
+{
+    const INIReader *reader;
+    const std::vector<bool> *selected; // per configuredPaths() entry
+    bool review;                       // B on the menu: decide first, then transfer
+};
+
 static void syncWorker(void *arg)
 {
-    const INIReader &reader = *(const INIReader *)arg;
+    const SyncRequest &request = *(const SyncRequest *)arg;
+    const INIReader &reader = *request.reader;
     if (reader.ParseError() >= 0)
-        runSync(reader);
+        runSync(reader, *request.selected, request.review);
     else
     {
         printf("Can't load configuration\n");
         debugConfigSummary(reader);
         frontend::setLastResult("configuration not loaded", false);
-        offerDebugLogSave();
+        offerLogSave();
     }
 }
 
@@ -857,8 +1105,18 @@ int main(int argc, char **argv)
     RemoteConfigs remotes = configuredRemotes(reader);
     std::vector<ConfigIssue> issues =
         reader.ParseError() >= 0 ? configIssues(reader, remotes) : std::vector<ConfigIssue>();
+    // Every path starts ticked; the picker's choice lasts for the session and
+    // 3DSync.ini is never rewritten for it.
+    std::vector<ConfiguredPath> paths = configuredPaths(reader);
+    std::vector<std::string> pathNames, pathLocals;
+    for (auto &path : paths)
+    {
+        pathNames.push_back(path.entry.remoteName);
+        pathLocals.push_back(path.entry.localBase);
+    }
+    std::vector<bool> selected(paths.size(), true);
     frontend::setMenuInfo(reader.ParseError() >= 0, remoteNames(remotes.remotes),
-                          countSyncPaths(reader), configuredFilters(reader).describe(),
+                          (int)paths.size(), configuredFilters(reader).describe(),
                           (int)issues.size());
 
     // Said once, before the menu: a remote that is set up wrongly is left out
@@ -881,6 +1139,12 @@ int main(int argc, char **argv)
         frontend::MenuChoice choice = frontend::waitForMenu();
         if (choice == frontend::MENU_EXIT)
             break;
+        if (choice == frontend::MENU_PATHS)
+        {
+            if (!paths.empty())
+                frontend::choosePaths(pathNames, pathLocals, selected);
+            continue;
+        }
 
         // Set before anything else runs: the providers read it when they build
         // their libcurl handle, and the engine when it logs a decision.
@@ -888,8 +1152,13 @@ int main(int argc, char **argv)
         // Per run, not per session: syncing twice should not offer the first
         // run's transcript along with the second's.
         debugLogReset();
+        g_logPath = logPath(debugEnabled());
+        if (!debugLogStart(g_logPath + ".part"))
+            printf(CONSOLE_RED "The log cannot be written to the SD\n"
+                   "card; this run keeps none.\n" CONSOLE_RESET);
 
-        frontend::runWorker(syncWorker, &reader);
+        SyncRequest request = {&reader, &selected, choice == frontend::MENU_REVIEW};
+        frontend::runWorker(syncWorker, &request);
         // after sync: fall back to the menu (sync again or exit)
     }
 

@@ -6,6 +6,7 @@
 #include <vector>
 
 class SyncUi; // sync/syncengine.h, which includes this header
+class ExtensionFilter; // sync/extfilter.h
 
 // One remote file, as reported by SyncProvider::list().
 struct RemoteFileInfo
@@ -19,6 +20,10 @@ struct RemoteFileInfo
     // whether the remote side changed: an MD5 for Drive, an ETag for WebDAV, or
     // "<size>:<mtime>" where the server offers nothing better.
     std::string tag;
+    // Bytes, or -1 when the listing did not say.  Only read where a conflict
+    // is checked by comparing contents: a different size settles it without
+    // a download, and a size over [Sync] CompareUpTo= skips the check.
+    long long size = -1;
 };
 
 // A remote that performSync() can sync a local folder against.  Everything the
@@ -31,10 +36,19 @@ public:
     // Short name for log lines, e.g. "Drive" or "SMB".
     virtual const char *name() const = 0;
 
+    // The name the user knows this remote by: "FTP (strict)" for a labelled
+    // one, as the summary and the prompts show it.  main sets it from the
+    // config; until then, and in the tests, it is name().
+    void setDisplayName(const std::string &displayName) { _displayName = displayName; }
+    std::string displayName() const
+    {
+        return _displayName.empty() ? std::string(name()) : _displayName;
+    }
+
     // Whether this backend is still experimental.  Defaults to true so a newly
     // added remote warns until someone has deliberately marked it stable: the
     // 3DS prints a notice with the issue tracker URL before syncing, and the
-    // docs badge it.  Only Google Drive returns false.
+    // docs badge it.  Every backend so far overrides it to false.
     virtual bool isExperimental() const { return true; }
 
     // Stable identifier for *this* remote, used to scope manifest keys so two
@@ -56,8 +70,22 @@ public:
     // "" on failure.  The handle is passed back to list() and upload().
     virtual std::string ensureRoot(const std::string &remoteName) = 0;
 
-    // List every file (not folder) under root, keyed by relPath.
-    virtual bool list(const std::string &root,
+    // The root handle for remoteName if that folder already exists, ""
+    // if it does not or the remote cannot tell; never creates anything.
+    // Only asked about a name with capitals, and only needed where folder
+    // names are case-sensitive: earlier versions sent a [Paths] name to the
+    // remote lowercased, so an existing setup may hold "gba" where the INI
+    // says "GBA" (#71).  Dropbox and Drive compare names ignoring case.
+    virtual std::string findRoot(const std::string &remoteName)
+    {
+        (void)remoteName;
+        return "";
+    }
+
+    // List every file (not folder) under root, keyed by relPath.  Files the
+    // entry's filter refuses may be left out: the engine drops them anyway,
+    // so this only saves work where each file costs a request (FTP's MDTM).
+    virtual bool list(const std::string &root, const ExtensionFilter &filter,
                       std::map<std::string, RemoteFileInfo> &out) = 0;
 
     // Download file to localPath.  Must land atomically: write to a temp file
@@ -89,6 +117,15 @@ public:
         return "";
     }
 
+    // Whether legacyUpload() takes over this upload-only entry, without doing
+    // it: a review-first sync holds such uploads back until the review is
+    // confirmed.  Must agree with legacyUpload().
+    virtual bool hasLegacyUpload(const std::string &remoteName) const
+    {
+        (void)remoteName;
+        return false;
+    }
+
     // Upload-only entries (UploadPaths=) on a provider that shipped its own
     // one-way upload before this interface existed.  Returning false — the
     // default — makes the engine mirror the folder with performSync() instead,
@@ -109,6 +146,9 @@ public:
     // Server clock as an RFC 3339 or RFC 7231 string, for skew detection.
     // "" when the provider does not report one.
     virtual std::string serverTime() const { return ""; }
+
+private:
+    std::string _displayName;
 };
 
 #endif
