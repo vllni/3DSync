@@ -260,3 +260,24 @@ TEST(review, nothing_to_do_lists_nothing)
     CHECK_EQ(countPlan(plan).downloads, 0);
     CHECK_EQ(countPlan(plan).uploads, 0);
 }
+
+TEST(review, a_folder_in_place_of_a_remote_file_is_not_planned)
+{
+    Fixture f;
+    const char *DIR_NAME = "/Game.sav";
+    f.remote.setRemote(DIR_NAME, "remote save");
+    f.local.write("/Game.sav/inner.sav", "kept", 1700000000);
+
+    EntryPlan plan;
+    CHECK(f.plan(plan));
+    // The review neither counts nor lists it, and says why under problems.
+    PlanCounts counts = countPlan(plan);
+    CHECK_EQ(counts.downloads, 2); // DOWN and BOTH only
+    for (auto &line : planLines(plan))
+        CHECK(line.find("Game.sav") == std::string::npos);
+    CHECK_EQ(f.summary.problems.size(), (size_t)1);
+
+    applyEntryPlan(plan, f.manifest, f.summary, f.ui);
+    CHECK_STR_EQ(f.local.read("/Game.sav/inner.sav"), "kept");
+    CHECK(!f.local.exists("/Game.sav.3dsbak"));
+}
