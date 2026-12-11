@@ -51,6 +51,9 @@ services:
     volumes:
       - ..:/workspaces/3DSync:cached
       - claude-config:/root/.claude
+      # gh keeps its login in ~/.config/gh; without a volume every rebuild
+      # logs it out, and pushing and PRs stop until `gh auth login`.
+      - gh-config:/root/.config/gh
     networks:
       default: {}
       emu: {}
@@ -178,6 +181,7 @@ services:
 
 volumes:
   claude-config: {}
+  gh-config: {}
 
 networks:
   # podman-compose needs "default" declared once a service names it.

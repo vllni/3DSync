@@ -147,7 +147,8 @@ The devcontainer is a compose project (`.devcontainer/compose.yaml`): the `dev` 
 - mcp-azahar's `logs` reads `svcOutputDebugString`, which 3DSync does not write; read the run from a debug run's saved log under `sdmc/3ds/3DSync/logs/` instead.
 - **The SD card needs `--sdmc`.** `mcp-azahar launch` runs Azahar in portable mode in its session directory, so without it the app sees a fresh, empty SD card at `<session dir>/user/sdmc` (`mcp-azahar status` prints it), not the mount, and every relaunch moves that one aside. The symptom is "Can't load configuration" with the INI plainly in `sdmc/`. Mounting at `$HOME/.local/share/azahar-emu` does nothing: that path is for an Azahar that is not portable.
 - The image is amd64 only, and Azahar segfaults on shutdown (exit 139); neither affects a run.
-- Claude Code's state survives a rebuild: `dev` mounts the named volume `claude-config` at `/root/.claude` and sets `CLAUDE_CONFIG_DIR` to it, which moves `~/.claude.json` (the login) in there too. Removing the volume (`down -v`) logs Claude out and drops its sessions and memory.
+- Claude Code's state survives a rebuild: `dev` mounts the named volume `claude-config` at `/root/.claude` and sets `CLAUDE_CONFIG_DIR` to it, which moves `~/.claude.json` (the login) in there too. Likewise `gh`'s login: the volume `gh-config` is `/root/.config/gh`. Removing the volumes (`down -v`) logs both out and drops Claude's sessions and memory.
+- **`smbclient` is in the dev image** for the SMB test server: `smbclient //172.31.58.20/3ds -p 1445 -U 3dsync%3dsync -m SMB3 -c 'recurse; ls'` shows what a sync left there (FTP and WebDAV are reachable with `curl`). Seeding a remote, or checking what a scenario did to it, needs nothing installed by hand.
 
 ### Version
 
