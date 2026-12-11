@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "../utils/certtrust.h"
+
 // ---------------------------------------------------------------------------
 // RemoteConfig  — which remotes 3DSync.ini configures, and how each takes part
 // ---------------------------------------------------------------------------
@@ -26,6 +28,12 @@
 //   VerifyTLS=false   WebDAV and FTP only: accept a server certificate that
 //                     cannot be verified (a NAS with a self-signed one).
 //                     Default true; Dropbox and Google Drive always verify.
+//   PinnedKey=, CACert=
+//                     WebDAV and FTP only: trust this key, or these CAs,
+//                     instead (see utils/certtrust.h).  One that does not
+//                     parse leaves the remote out; either one overrides
+//                     VerifyTLS=false, and PinnedKey= alone decides when
+//                     both are given.
 //   Only=saves, gba   the [Paths]-style names this remote takes part in.
 //                     Missing or empty: every one.  Commas and whitespace
 //                     separate, as in [Filter] Extensions=.
@@ -59,11 +67,17 @@ struct RemoteConfig
     std::string label;   // "" for the unnamed one
     RemoteRole role;
     std::set<std::string> only; // entry names; empty = every entry
-    // Check the server's TLS certificate.  Only WebDAV and FTP can turn it off.
-    bool verifyTls = true;
+    // How the server's TLS certificate is checked.  Only WebDAV and FTP can
+    // change it from the public roots, or turn it off.
+    TlsTrust tls;
     // FTP's TLS=, checked: "none", "try", "require" or "implicit".  An unknown
     // value is an issue and reads as "require", never as a weaker mode.
     std::string ftpTls = "try";
+    // Google Drive's Folder.<name>=: the Drive folder chosen in the
+    // configurator for the entry of that name (lowercased), used as its folder
+    // as it is, with no lookup by name above it.  A name that is no
+    // configured entry is an issue and left out.
+    std::map<std::string, std::string> driveFolders;
 
     // "SMB", or "SMB (backup)" for a labelled one.  The name the log, the
     // conflict prompt and the summary use.
@@ -71,6 +85,10 @@ struct RemoteConfig
 
     // Whether this remote takes part in the entry of that name.
     bool syncs(const std::string &entryName) const;
+    // Whether it is a participant in such an entry: named by its Only=, and
+    // not an upload-only entry for a source, which is never written to.  A
+    // remote that is one in no entry of a run is not connected for it.
+    bool takesPart(const std::string &entryName, bool uploadOnly) const;
 };
 
 // Something in a remote section the user has to fix.  Shown before a sync
@@ -94,8 +112,8 @@ struct RemoteConfigs
     // FTP, WebDAV), the unnamed one of a type before its labelled ones.
     std::vector<RemoteConfig> remotes;
     // In section order.  A remote section missing a required key, one of an
-    // unknown type behind a ':', an empty label, a bad Role= and an Only=
-    // naming no configured path.
+    // unknown type behind a ':', an empty label, a bad Role=, an Only= naming
+    // no configured path and a Drive Folder.<name>= naming none.
     std::vector<ConfigIssue> issues;
 };
 
@@ -111,5 +129,20 @@ std::string remoteNames(const std::vector<RemoteConfig> &remotes);
 // one, so nothing it synced before is forgotten, and that plus "#<label>" for
 // a labelled one.  Renaming a label therefore starts its state afresh.
 std::string manifestScope(const RemoteConfig &remote, const std::string &providerPrefix);
+
+// [Sync] CompareUpTo=: the largest file, in KB, that a conflict on a remote
+// without content hashes (SMB, FTP, WebDAV) is downloaded for, to check
+// whether the two copies really differ.  Missing or empty is the default; 0
+// is no limit, and bytes is then COMPARE_UP_TO_UNLIMITED.  False, with bytes
+// left at the default, for anything but a whole number.
+extern const long long COMPARE_UP_TO_DEFAULT_KB;
+extern const long long COMPARE_UP_TO_UNLIMITED;
+bool parseCompareUpTo(const std::string &value, long long &bytes);
+
+// [Sync] CompareConflicts=: false turns that check off, whatever
+// CompareUpTo= says, so every such conflict is asked about.  true/yes/1/on
+// or false/no/0/off, any case; missing or empty is on.  False, with on left
+// true, for anything else.
+bool parseCompareConflicts(const std::string &value, bool &on);
 
 #endif

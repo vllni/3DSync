@@ -155,36 +155,16 @@
                   <!-- Google Drive -->
                   <div class="auth-settings" data-provider="googledrive" id="auth-settings-googledrive">
                     <div>
-                      <div style="margin-bottom:12px">
-                        <label class="btn blue darken-3 btn-small" for="gdrive-json-import" style="cursor:pointer">
-                          <i class="material-icons left">upload_file</i> Import client_secret.json
-                        </label>
-                        <input type="file" id="gdrive-json-import" accept=".json" style="display:none">
-                        <span id="gdrive-json-status" style="margin-left:8px;font-size:0.82em"></span>
-                      </div>
-                      <div class="input-field">
-                        <input id="gdrive-client-id" class="white-text" type="text" autocomplete="off"
-                          spellcheck="false">
-                        <label for="gdrive-client-id" class="white-text">Client ID</label>
-                      </div>
-                      <div class="input-field">
-                        <input id="gdrive-client-secret" class="white-text" type="password"
-                          autocomplete="new-password" spellcheck="false">
-                        <label for="gdrive-client-secret" class="white-text">Client Secret</label>
-                      </div>
-                      <div class="input-field">
-                        <input id="gdrive-folder-id" class="white-text" type="text">
-                        <label for="gdrive-folder-id" class="white-text">Folder ID (optional)</label>
-                        <span class="helper-text white-text" style="opacity:0.7">Leave blank to use the root of My
-                          Drive. To scope to a subfolder, open it in Google Drive and paste the URL or just the ID —
-                          drive.google.com/drive/folders/<strong>THIS_PART</strong></span>
-                      </div>
+                      <p class="white-text panel-intro" id="gdrive-shared-intro">Log in with your Google account. 3DSync
+                        then sees only the Drive folders and files you choose for it in the next step, and those it
+                        creates itself. Needs <strong>3DSync 0.9.0</strong> or newer on the 3DS; for an older one, use
+                        expert mode.</p>
                       <a href="#" id="gdrive-login" class="btn blue darken-3"><i
                           class="material-icons left">add_to_drive</i> Login with Google Drive</a>
                       <span class="test-result login-status" id="login-status-googledrive" role="status"
                         aria-live="polite"></span>
-                      <p class="white-text privilege-tip"><i class="material-icons">verified_user</i><span>3DSync is given access to your whole Drive. If the 3DS or its SD card goes missing,
-                          remove that access under <a href="https://myaccount.google.com/connections" target="_blank"
+                      <p class="white-text privilege-tip" id="gdrive-tip-shared"><i class="material-icons">verified_user</i><span>If the 3DS or its SD card goes missing,
+                          remove 3DSync under <a href="https://myaccount.google.com/connections" target="_blank"
                             rel="noopener noreferrer">Third-party apps &amp; services</a> &mdash; the token stops
                           working at once, and nothing else changes.</span></p>
                       <div class="test-row">
@@ -193,25 +173,65 @@
                         <span class="test-result" id="test-result-googledrive" role="status" aria-live="polite"></span>
                       </div>
                       <br><br>
-                      <div class="card-panel blue darken-4 white-text" style="font-size:0.82em">
-                        <p style="margin:0 0 6px 0">In <a href="https://console.cloud.google.com/apis/credentials"
-                            target="_blank" rel="noopener noreferrer" class="white-text"
-                            style="text-decoration:underline">Google Cloud Console</a>, create a
-                          project, enable the Drive API, and create an <strong>OAuth 2.0 Web application</strong>
-                          credential. Add <strong>https://3dsync.vllni.dev/configurator.html</strong> as an
-                          authorized redirect
-                          URI. The refresh token is stored in the config so you won't need to log in again.</p>
-                        <p style="margin:0 0 4px 0"><strong>To get the JSON file:</strong></p>
-                        <ol style="margin:0 0 0 16px;padding:0">
-                          <li>Open <a href="https://console.cloud.google.com/apis/credentials" target="_blank"
-                              rel="noopener noreferrer" class="white-text" style="text-decoration:underline">APIs &amp;
-                              Services &rarr; Credentials</a></li>
-                          <li>Click the name of your <strong>OAuth 2.0 Client ID</strong> to open it</li>
-                          <li>In the <strong>Client secrets</strong> panel, click <strong>+ Add secret</strong></li>
-                          <li>The new secret row shows a <strong>&darr; download</strong> icon &mdash; click it
-                            immediately (it disappears after you leave the page)</li>
-                          <li>Import the downloaded file with the button above, then disable your old secret</li>
-                        </ol>
+                      <p style="margin:0">
+                        <label>
+                          <input type="checkbox" class="filled-in" id="gdrive-expert-mode">
+                          <span class="white-text" style="font-size:0.88em">Expert mode: use my own Google Cloud
+                            client</span>
+                        </label>
+                      </p>
+                      <div id="gdrive-expert-panel" style="display:none">
+                        <p class="white-text panel-intro">Your own client gives 3DSync your whole Drive, so it also
+                          finds files other apps put there &mdash; an emulator on your phone saving into a folder, for
+                          instance. It works with every 3DSync version.</p>
+                        <div style="margin-bottom:12px">
+                          <label class="btn blue darken-3 btn-small" for="gdrive-json-import" style="cursor:pointer">
+                            <i class="material-icons left">upload_file</i> Import client_secret.json
+                          </label>
+                          <input type="file" id="gdrive-json-import" accept=".json" style="display:none">
+                          <span id="gdrive-json-status" style="margin-left:8px;font-size:0.82em"></span>
+                        </div>
+                        <div class="input-field">
+                          <input id="gdrive-client-id" class="white-text" type="text" autocomplete="off"
+                            spellcheck="false">
+                          <label for="gdrive-client-id" class="white-text">Client ID</label>
+                        </div>
+                        <div class="input-field">
+                          <input id="gdrive-client-secret" class="white-text" type="password"
+                            autocomplete="new-password" spellcheck="false">
+                          <label for="gdrive-client-secret" class="white-text">Client Secret</label>
+                        </div>
+                        <div class="input-field">
+                          <input id="gdrive-folder-id" class="white-text" type="text">
+                          <label for="gdrive-folder-id" class="white-text">Folder ID (optional)</label>
+                          <span class="helper-text white-text" style="opacity:0.7">Leave blank to use the root of My
+                            Drive. To scope to a subfolder, open it in Google Drive and paste the URL or just the ID —
+                            drive.google.com/drive/folders/<strong>THIS_PART</strong></span>
+                        </div>
+                        <p class="white-text privilege-tip"><i class="material-icons">verified_user</i><span>3DSync is given access to your whole Drive. If the 3DS or its SD card goes missing,
+                            remove that access under <a href="https://myaccount.google.com/connections" target="_blank"
+                              rel="noopener noreferrer">Third-party apps &amp; services</a> &mdash; the token stops
+                            working at once, and nothing else changes.</span></p>
+                        <div class="card-panel blue darken-4 white-text" style="font-size:0.82em">
+                          <p style="margin:0 0 6px 0">In <a href="https://console.cloud.google.com/apis/credentials"
+                              target="_blank" rel="noopener noreferrer" class="white-text"
+                              style="text-decoration:underline">Google Cloud Console</a>, create a
+                            project, enable the Drive API, and create an <strong>OAuth 2.0 Web application</strong>
+                            credential. Add <strong>https://3dsync.vllni.dev/configurator.html</strong> as an
+                            authorized redirect
+                            URI. The refresh token is stored in the config so you won't need to log in again.</p>
+                          <p style="margin:0 0 4px 0"><strong>To get the JSON file:</strong></p>
+                          <ol style="margin:0 0 0 16px;padding:0">
+                            <li>Open <a href="https://console.cloud.google.com/apis/credentials" target="_blank"
+                                rel="noopener noreferrer" class="white-text" style="text-decoration:underline">APIs &amp;
+                                Services &rarr; Credentials</a></li>
+                            <li>Click the name of your <strong>OAuth 2.0 Client ID</strong> to open it</li>
+                            <li>In the <strong>Client secrets</strong> panel, click <strong>+ Add secret</strong></li>
+                            <li>The new secret row shows a <strong>&darr; download</strong> icon &mdash; click it
+                              immediately (it disappears after you leave the page)</li>
+                            <li>Import the downloaded file with the button above, then disable your old secret</li>
+                          </ol>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -344,13 +364,45 @@
                       </div>
                     </div>
                     <p class="white-text field-note" id="ftp-tls-note"></p>
-                    <p class="cert-option">
-                      <label>
-                        <input type="checkbox" class="filled-in" id="ftp-insecure">
-                        <span class="white-text" style="font-size:0.88em">The server uses its own certificate
-                          (self-signed, as many NAS do): don't check it</span>
-                      </label>
-                    </p>
+                    <div class="row cert-option">
+                      <div class="col s12">
+                        <label class="white-text select-label" for="ftp-cert">Server certificate</label>
+                        <select id="ftp-cert" class="browser-default dark-select cert-mode" data-provider="ftp">
+                          <option value="public" selected>Check it against the public authorities (Let's Encrypt
+                            and the like)</option>
+                          <option value="key">Trust this server's key (self-signed, as many NAS have)</option>
+                          <option value="ca">Trust certificates from my own CA (home or router CA)</option>
+                          <option value="off">Don't check it &mdash; anyone on the network could pose as the
+                            server</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="row cert-panel" data-provider="ftp" data-mode="key">
+                      <div class="input-field col s12">
+                        <input id="ftp-pinned-key" class="white-text remote-field" type="text" autocomplete="off"
+                          spellcheck="false">
+                        <label for="ftp-pinned-key" class="white-text">Public key SHA-256</label>
+                        <span class="helper-text white-text" data-error="">In Chrome: the padlock &rarr;
+                          certificate &rarr; <strong>SHA-256 fingerprint, Public key</strong>. Or sync once from
+                          the 3DS: it shows the key the server presented, and the saved log keeps it. Stays valid
+                          as long as the server keeps its key; a certificate fingerprint works too, but changes with
+                          every renewal.</span>
+                      </div>
+                    </div>
+                    <div class="row cert-panel" data-provider="ftp" data-mode="ca">
+                      <div class="col s12">
+                        <input id="ftp-ca-cert" type="hidden">
+                        <input id="ftp-ca-file" class="cert-file" data-provider="ftp" type="file"
+                          accept=".pem,.crt,.cer,.der,application/x-x509-ca-cert,application/x-pem-file" hidden>
+                        <a href="#" class="btn-flat white-text cert-choose" data-provider="ftp"><i
+                            class="material-icons left">upload_file</i>Choose CA certificate</a>
+                        <span class="white-text cert-status" id="ftp-ca-status" role="status"></span>
+                        <p class="white-text field-note">The certificate of the authority that signed the
+                          server's, not the server's own. It is written into 3DSync.ini, so nothing else needs
+                          copying to the SD card. The server's certificate must name the address in
+                          Host.</p>
+                      </div>
+                    </div>
                     <div class="test-row test-unavailable">
                       <i class="material-icons">info_outline</i>
                       <span>A web page cannot open FTP connections, so these settings can only be tried from the
@@ -392,13 +444,45 @@
                       </div>
                     </div>
                     <p class="white-text field-note" id="webdav-url-note"></p>
-                    <p class="cert-option">
-                      <label>
-                        <input type="checkbox" class="filled-in" id="webdav-insecure">
-                        <span class="white-text" style="font-size:0.88em">The server uses its own certificate
-                          (self-signed, as many NAS do): don't check it</span>
-                      </label>
-                    </p>
+                    <div class="row cert-option">
+                      <div class="col s12">
+                        <label class="white-text select-label" for="webdav-cert">Server certificate</label>
+                        <select id="webdav-cert" class="browser-default dark-select cert-mode" data-provider="webdav">
+                          <option value="public" selected>Check it against the public authorities (Let's Encrypt
+                            and the like)</option>
+                          <option value="key">Trust this server's key (self-signed, as many NAS have)</option>
+                          <option value="ca">Trust certificates from my own CA (home or router CA)</option>
+                          <option value="off">Don't check it &mdash; anyone on the network could pose as the
+                            server</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="row cert-panel" data-provider="webdav" data-mode="key">
+                      <div class="input-field col s12">
+                        <input id="webdav-pinned-key" class="white-text remote-field" type="text" autocomplete="off"
+                          spellcheck="false">
+                        <label for="webdav-pinned-key" class="white-text">Public key SHA-256</label>
+                        <span class="helper-text white-text" data-error="">In Chrome: the padlock &rarr;
+                          certificate &rarr; <strong>SHA-256 fingerprint, Public key</strong>. Or sync once from
+                          the 3DS: it shows the key the server presented, and the saved log keeps it. Stays valid
+                          as long as the server keeps its key; a certificate fingerprint works too, but changes with
+                          every renewal.</span>
+                      </div>
+                    </div>
+                    <div class="row cert-panel" data-provider="webdav" data-mode="ca">
+                      <div class="col s12">
+                        <input id="webdav-ca-cert" type="hidden">
+                        <input id="webdav-ca-file" class="cert-file" data-provider="webdav" type="file"
+                          accept=".pem,.crt,.cer,.der,application/x-x509-ca-cert,application/x-pem-file" hidden>
+                        <a href="#" class="btn-flat white-text cert-choose" data-provider="webdav"><i
+                            class="material-icons left">upload_file</i>Choose CA certificate</a>
+                        <span class="white-text cert-status" id="webdav-ca-status" role="status"></span>
+                        <p class="white-text field-note">The certificate of the authority that signed the
+                          server's, not the server's own. It is written into 3DSync.ini, so nothing else needs
+                          copying to the SD card. The server's certificate must name the address in
+                          the URL.</p>
+                      </div>
+                    </div>
                     <div class="test-row">
                       <a href="#" class="btn white blue-text text-darken-3 test-connection" data-provider="webdav"><i
                           class="material-icons left">network_check</i>Test connection</a>
@@ -502,6 +586,17 @@
                     <div id="routing-table" class="routing-table"></div>
                     <p class="white-text field-note" id="routing-note"></p>
                   </div>
+                  <div id="drive-folders-section" class="drive-folders-section">
+                    <h4 class="white-text">Google Drive folders</h4>
+                    <p class="white-text panel-intro">Choose the Drive folder each 3DS folder syncs with. 3DSync sees
+                      only what you choose here and what it creates itself: after choosing a folder, select the saves
+                      already in it. A save your phone adds there later has to be added the same way. Without a
+                      chosen folder, 3DSync creates one with the folder's name in My Drive. In Google's window, a
+                      double tap (or double click) opens a folder and a single one selects it. When selecting saves,
+                      the window opens again after each one; press Cancel when you have them all.</p>
+                    <div id="drive-folders" class="drive-folders"></div>
+                    <p class="white-text field-note" id="drive-folders-note"></p>
+                  </div>
                   <h4 class="white-text">File Types</h4>
                   <div class="row">
                     <div class="input-field col s12">
@@ -515,6 +610,29 @@
                     <p class="white-text panel-intro">A folder can have its own list instead. Leave it blank to use
                       the one above; <strong>*</strong> syncs every file in that folder.</p>
                     <div id="folder-filters" class="folder-filters"></div>
+                  </div>
+                  <div id="conflicts-section" class="conflicts-section">
+                    <h4 class="white-text">Conflicts</h4>
+                    <p class="white-text panel-intro">When a save changed both on the 3DS and on an SMB, FTP or WebDAV
+                      remote, 3DSync first downloads the remote copy to see whether it is the same file. It only asks
+                      you when the two really differ.</p>
+                    <p class="compare-option">
+                      <label>
+                        <input type="checkbox" class="filled-in" id="compare-conflicts" checked>
+                        <span class="white-text" style="font-size:0.88em">Check whether both copies are the same
+                          before asking</span>
+                      </label>
+                    </p>
+                    <div class="row">
+                      <div class="input-field col s12">
+                        <input id="compare-up-to" class="white-text" type="text" inputmode="numeric"
+                          autocomplete="off" spellcheck="false">
+                        <label for="compare-up-to" class="white-text">Largest file to check, in KB (optional)</label>
+                        <span class="helper-text white-text" data-error="">Blank: <strong>4096</strong> (4 MB),
+                          enough for any save. <strong>0</strong>: any size, which can take minutes for a ROM on a
+                          slow server.</span>
+                      </div>
+                    </div>
                   </div>
                   <br>
                   <div class="step-actions">

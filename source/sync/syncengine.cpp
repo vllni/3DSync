@@ -1,6 +1,7 @@
 #include "syncengine.h"
 
 #include <map>
+#include <memory>
 #include <stdio.h>
 #include <sys/stat.h>
 
@@ -29,6 +30,10 @@ struct Side
     long long held;   // generation it holds as of its last sync, 0: unknown
     bool changed;     // new there, or its tag moved since its last sync
     bool sameAsLocal; // provably holds the 3DS's current bytes
+    // Its copy, fetched to compare with the 3DS's and found different: if
+    // this side wins the conflict, it is moved into place instead of being
+    // downloaded again.  "" when there is none.
+    std::string fetched;
 };
 
 struct LocalFile
@@ -74,14 +79,17 @@ std::string join(const std::vector<std::string> &names)
 // Each records its own failure: one file failing must not stop the rest of
 // the run, and leaves nothing on screen when the provider reported it quietly.
 static bool uploadTo(Side &s, const std::string &relPath, const std::string &localPath,
-                     long long generation, SyncSummary &summary)
+                     long long generation, SyncSummary &summary, SyncUi &ui)
 {
     std::string tag, id;
     if (!s.p->provider->upload(s.p->root, relPath, localPath, s.file, tag, id))
     {
         debugf("upload failed: %s -> %s %s%s\n", localPath.c_str(), s.p->label.c_str(),
                s.p->root.c_str(), relPath.c_str());
-        summary.failures.push_back({localPath, "upload", s.p->label});
+        // START stops a transfer part way; the run says it was cancelled,
+        // and the file is simply still to do.
+        if (!ui.cancelRequested())
+            summary.failures.push_back({localPath, "upload", s.p->label});
         return false;
     }
     if (tag.empty())
@@ -97,18 +105,34 @@ static bool uploadTo(Side &s, const std::string &relPath, const std::string &loc
     return true;
 }
 
-static bool downloadFrom(Side &s, const std::string &localPath, SyncSummary &summary)
+static bool downloadFrom(Side &s, const std::string &localPath, SyncSummary &summary,
+                         SyncUi &ui)
 {
     // A remote folder that does not exist locally yet is the normal case on a
     // first sync, so the destination is prepared here rather than leaving every
     // provider to remember it.
     mkparents(localPath);
 
+    // The conflict check already fetched this version in full.
+    if (!s.fetched.empty())
+    {
+        std::string fetched = s.fetched;
+        s.fetched.clear(); // replaceLocalFile() consumes it either way
+        if (replaceLocalFile(fetched, localPath))
+        {
+            debugf("  used the copy fetched to compare, no second download\n");
+            summary.downloaded++;
+            return true;
+        }
+        debugf("  could not move the compared copy into place, downloading again\n");
+    }
+
     if (!s.p->provider->download(*s.file, localPath))
     {
         debugf("download failed: %s %s -> %s\n", s.p->label.c_str(),
                s.file->relPath.c_str(), localPath.c_str());
-        summary.failures.push_back({localPath, "download", s.p->label});
+        if (!ui.cancelRequested())
+            summary.failures.push_back({localPath, "download", s.p->label});
         return false;
     }
     if (s.file->tag.empty())
@@ -119,16 +143,124 @@ static bool downloadFrom(Side &s, const std::string &localPath, SyncSummary &sum
 }
 
 // ---------------------------------------------------------------------------
-// syncFile  — decide one file with every side in view
+// sameAsLocalCopy  — is a conflicting side really a different version?
+// ---------------------------------------------------------------------------
+// Drive and Dropbox prove it with a content hash before a conflict is ever
+// raised.  SMB, FTP and WebDAV tag with size and time, which a copy made
+// separately (a remote added with the saves already on it, a file copied
+// back by hand) never matches; the only proof is the bytes.  So within the
+// configured size the remote copy is downloaded to a temp file beside the
+// save and compared: a different size settles it without a download, and
+// anything that cannot be checked is a conflict, as before.
+// ---------------------------------------------------------------------------
+static bool sameAsLocalCopy(Side &s, int index, const std::string &localPath,
+                            long long localSize, long long compareUpTo)
+{
+    const char *label = s.p->label.c_str();
+    if (!s.p->provider->localTag(localPath).empty())
+        return false; // a content hash already said they differ
+    if (s.file->size >= 0 && s.file->size != localSize)
+    {
+        debugf("  %s: %lld bytes against the 3DS's %lld, a real conflict\n", label,
+               s.file->size, localSize);
+        return false;
+    }
+    long long size = s.file->size >= 0 ? s.file->size : localSize;
+    if (size > compareUpTo)
+    {
+        debugf("  %s: %lld bytes, over CompareUpTo=, not compared\n", label, size);
+        return false;
+    }
+
+    // One per side, as several can be compared for one conflict.  Ends in the
+    // transfer suffix, so a leftover is never synced as a save.
+    char suffix[24];
+    snprintf(suffix, sizeof(suffix), ".compare%d", index);
+    std::string tmpPath = localPath + suffix + TEMP_SUFFIX;
+    if (!s.p->provider->download(*s.file, tmpPath))
+    {
+        debugf("  %s: could not fetch it to compare\n", label);
+        remove(tmpPath.c_str());
+        return false;
+    }
+    int same = compareFiles(tmpPath, localPath);
+    debugf("  %s: compared %lld bytes, %s\n", label, size,
+           same == 1 ? "the same as the 3DS" : "they differ");
+    if (same == 0)
+        s.fetched = tmpPath; // kept in case this side wins
+    else if (remove(tmpPath.c_str()) != 0)
+        debugErrno("removing the comparison copy", tmpPath);
+    return same == 1;
+}
+
+// ---------------------------------------------------------------------------
+// FilePlan  — one file, decided and not yet carried out
+// ---------------------------------------------------------------------------
+// decideFile() fills it with every side in view, asking about a conflict;
+// applyFile() does the transfers and writes the manifest.  A normal sync
+// applies each plan at once; a review-first sync decides every file of every
+// entry, shows what it will do, and applies them all afterwards.
+// ---------------------------------------------------------------------------
+enum PlanKind
+{
+    PLAN_NOTHING, // skipped, or only on a sink: nothing to do
+    PLAN_DROP,    // gone on every side: forget its records
+    PLAN_SYNC     // bring every side to the version from `source`
+};
+
+// What a side gets once the source's version is on the 3DS.
+enum SideAction
+{
+    SIDE_NONE,
+    SIDE_SOURCE,   // where the version came from: record it
+    SIDE_SAME,     // already holds the 3DS's bytes: record it
+    SIDE_READONLY, // never written: note what it holds
+    SIDE_RENUMBER, // holds the version already: update its generation
+    SIDE_UPLOAD    // sent the version
+};
+
+struct FilePlan
+{
+    std::string relPath, localPath, localKey;
+    LocalFile local; // the 3DS's copy when decided
+    std::vector<Side> sides;
+    std::vector<SideAction> actions; // per side, for PLAN_SYNC
+    PlanKind kind = PLAN_NOTHING;
+    int source = -2; // -1 the 3DS, >= 0 a side
+    long long generation = 0;
+
+    FilePlan() {}
+    FilePlan(const FilePlan &) = delete;
+    FilePlan &operator=(const FilePlan &) = delete;
+    // A compared copy no side used is removed with the plan, however the
+    // decision or the transfer ended.
+    ~FilePlan()
+    {
+        for (auto &s : sides)
+            if (!s.fetched.empty() && remove(s.fetched.c_str()) != 0)
+                debugErrno("removing the comparison copy", s.fetched);
+    }
+};
+
+EntryPlan::EntryPlan() : entry(NULL) {}
+EntryPlan::~EntryPlan() {}
+
+// ---------------------------------------------------------------------------
+// decideFile  — decide one file with every side in view
 // ---------------------------------------------------------------------------
 // Returns false only when the user cancelled at a conflict prompt.
 // ---------------------------------------------------------------------------
-static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
-                     const std::string &relPath, const std::string &localPath,
-                     SyncSummary &summary, SyncUi &ui)
+static bool decideFile(std::vector<Participant *> &live, Manifest &manifest,
+                       const std::string &relPath, const std::string &localPath,
+                       long long compareUpTo, SyncSummary &summary, SyncUi &ui,
+                       FilePlan &plan)
 {
     LocalFile local = statLocal(localPath);
     const std::string localKey = LOCAL_PREFIX + localPath;
+    plan.relPath = relPath;
+    plan.localPath = localPath;
+    plan.localKey = localKey;
+    plan.local = local;
     // A remote file whose local name is a folder: downloading would move the
     // folder aside as a backup, and uploading has nothing to send.
     if (local.inTheWay)
@@ -136,10 +268,10 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
         printf(CONSOLE_RED "  Skipped, a folder has this name:\n" CONSOLE_RESET);
         printf("    %s\n", localPath.c_str());
         summary.problems.push_back(localPath + " (a folder has its name)");
-        return true;
+        return true; // PLAN_NOTHING: a review lists nothing for it
     }
 
-    std::vector<Side> sides;
+    std::vector<Side> &sides = plan.sides;
     for (Participant *p : live)
     {
         Side s;
@@ -234,20 +366,7 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
         anywhere = anywhere || s.file != NULL;
     if (!anywhere)
     {
-        bool dropped = false;
-        for (auto &s : sides)
-            if (s.inManifest)
-            {
-                manifest.remove(s.key);
-                dropped = true;
-            }
-        if (manifest.has(localKey))
-        {
-            manifest.remove(localKey);
-            dropped = true;
-        }
-        if (dropped)
-            debugf("  -> gone on every side, dropping its records\n");
+        plan.kind = PLAN_DROP;
         return true;
     }
 
@@ -286,6 +405,24 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
                 candidates.insert(candidates.begin(), -1);
                 break;
             }
+
+    // --- A conflict may be the same bytes, reached separately ---
+    if (candidates.size() > 1 && local.exists && compareUpTo > 0)
+    {
+        for (size_t k = 0; k < candidates.size();)
+        {
+            int c = candidates[k];
+            if (c >= 0 && sameAsLocalCopy(sides[c], c, localPath, local.size, compareUpTo))
+            {
+                sides[c].sameAsLocal = true;
+                candidates.erase(candidates.begin() + k);
+            }
+            else
+                k++;
+        }
+        if (ui.cancelRequested())
+            return false;
+    }
 
     // --- Pick the version every side ends up with ---
     int source = -2; // -2: none
@@ -334,7 +471,6 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
         }
     }
 
-    size_t failuresBefore = summary.failures.size();
     long long baseGen = hasBase ? base.generation : 0;
     long long generation = baseGen;
     if (source == -1)
@@ -349,11 +485,90 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
         // so the sides that hold it are not sent it again.
         if (!(hasBase && !s.changed && s.held == baseGen))
             generation = baseGen + 1;
-        if (!downloadFrom(s, localPath, summary))
-            return true; // nothing is copied from a version that did not arrive
     }
 
-    local = statLocal(localPath);
+    // What every other side gets once that version is on the 3DS.
+    plan.actions.assign(sides.size(), SIDE_NONE);
+    for (size_t i = 0; i < sides.size(); i++)
+    {
+        Side &s = sides[i];
+        if ((int)i == source)
+            plan.actions[i] = SIDE_SOURCE;
+        else if (s.sameAsLocal && source == -1)
+            plan.actions[i] = SIDE_SAME;
+        else if (s.p->readOnly)
+            plan.actions[i] = SIDE_READONLY;
+        else
+        {
+            bool behind = s.file == NULL || s.held == 0 || s.held < generation;
+            // A sink is only sent what it lacks; a change made on it is left
+            // alone.  Any other side that changed and is not the source lost
+            // a conflict.
+            bool upload = s.p->sink ? behind : (behind || s.changed);
+            plan.actions[i] = upload ? SIDE_UPLOAD : SIDE_RENUMBER;
+        }
+    }
+    plan.kind = PLAN_SYNC;
+    plan.source = source;
+    plan.generation = generation;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// applyFile  — carry out a decided file: transfers, then the manifest
+// ---------------------------------------------------------------------------
+static void applyFile(FilePlan &plan, Manifest &manifest, SyncSummary &summary, SyncUi &ui)
+{
+    std::vector<Side> &sides = plan.sides;
+    const std::string &localPath = plan.localPath;
+
+    if (plan.kind == PLAN_DROP)
+    {
+        bool dropped = false;
+        for (auto &s : sides)
+            if (s.inManifest)
+            {
+                manifest.remove(s.key);
+                dropped = true;
+            }
+        if (manifest.has(plan.localKey))
+        {
+            manifest.remove(plan.localKey);
+            dropped = true;
+        }
+        if (dropped)
+            debugf("  -> gone on every side, dropping its records\n");
+        return;
+    }
+    if (plan.kind != PLAN_SYNC)
+        return;
+
+    // Decided from the 3DS's copy as it was then.  A review-first sync applies
+    // its plans later, and a save played in between is not overwritten.
+    LocalFile now = statLocal(localPath);
+    if (now.exists != plan.local.exists ||
+        (now.exists && (now.mtime != plan.local.mtime || now.size != plan.local.size)))
+    {
+        printf("  %s\n  changed after the review; left alone\n", localPath.c_str());
+        summary.problems.push_back(localPath + " (changed after the review)");
+        return;
+    }
+
+    size_t failuresBefore = summary.failures.size();
+    int source = plan.source;
+    long long generation = plan.generation;
+    if (source >= 0)
+    {
+        Side &s = sides[source];
+        // The remote stopped working since the plan was made; it is reported
+        // once, for the whole run.
+        if (s.p->provider->hasFatalError())
+            return;
+        if (!downloadFrom(s, localPath, summary, ui))
+            return; // nothing is copied from a version that did not arrive
+    }
+
+    LocalFile local = statLocal(localPath);
     if (!local.exists)
         debugErrno("stat after sync", localPath);
 
@@ -361,7 +576,8 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
     for (size_t i = 0; i < sides.size(); i++)
     {
         Side &s = sides[i];
-        if ((int)i == source)
+        SideAction action = plan.actions[i];
+        if (action == SIDE_SOURCE)
         {
             ManifestEntry rec = {local.mtime, local.size, s.file->tag, s.file->id, generation};
             manifest.set(s.key, rec);
@@ -370,14 +586,12 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
         if (s.p->provider->hasFatalError())
             continue;
 
-        if (s.sameAsLocal && source == -1)
+        if (action == SIDE_SAME)
         {
             ManifestEntry rec = {local.mtime, local.size, s.file->tag, s.file->id, generation};
             manifest.set(s.key, rec);
-            continue;
         }
-
-        if (s.p->readOnly)
+        else if (action == SIDE_READONLY)
         {
             // Nothing is sent to it.  A change of its own that did not win is
             // taken note of, so it is not raised again next run, while the
@@ -394,23 +608,17 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
             }
             if (s.file == NULL || s.held < generation)
                 debugf("  %s is read-only, not sent this version\n", s.p->label.c_str());
-            continue;
         }
-
-        bool behind = s.file == NULL || s.held == 0 || s.held < generation;
-        // A sink is only sent what it lacks; a change made on it is left alone.
-        // Any other side that changed and is not the source lost a conflict.
-        bool upload = s.p->sink ? behind : (behind || s.changed);
-        if (!upload)
+        else if (action == SIDE_RENUMBER)
         {
             if (s.rec.generation != generation)
             {
                 s.rec.generation = generation; // an older record, now numbered
                 manifest.set(s.key, s.rec);
             }
-            continue;
         }
-        if (uploadTo(s, relPath, localPath, generation, summary))
+        else if (action == SIDE_UPLOAD &&
+                 uploadTo(s, plan.relPath, localPath, generation, summary, ui))
         {
             manifest.set(s.key, s.rec);
             uploadedTo.push_back(s.p->label);
@@ -420,7 +628,7 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
     if (local.exists)
     {
         ManifestEntry rec = {local.mtime, local.size, "", "", generation};
-        manifest.set(localKey, rec);
+        manifest.set(plan.localKey, rec);
     }
 
     if (source >= 0)
@@ -429,14 +637,46 @@ static bool syncFile(std::vector<Participant *> &live, Manifest &manifest,
         summary.changes.push_back({localPath, "uploaded", join(uploadedTo)});
     if (source < 0 && uploadedTo.empty() && summary.failures.size() == failuresBefore)
         summary.checkedPaths.insert(localPath);
-    return true;
 }
 
 // ---------------------------------------------------------------------------
-// syncEntry
+// resolveRoot  — the remote folder for an entry, spelled as the INI has it
 // ---------------------------------------------------------------------------
-bool syncEntry(std::vector<Participant> &participants, Manifest &manifest,
-               const SyncEntry &entry, SyncSummary &summary, SyncUi &ui)
+// Earlier versions lowercased the name ("GBA" became "gba"), so a remote that
+// tells names apart by case may hold the folder under that spelling.  It is
+// used only when the folder as written is missing, and found without creating
+// either one; otherwise, and on remotes that cannot tell, ensureRoot() as ever.
+// ---------------------------------------------------------------------------
+static std::string resolveRoot(SyncProvider &provider, const std::string &label,
+                               const std::string &remoteName)
+{
+    std::string lowered = asciiLower(remoteName);
+    if (lowered == remoteName)
+        return provider.ensureRoot(remoteName);
+
+    std::string root = provider.findRoot(remoteName);
+    if (!root.empty() || provider.hasFatalError())
+        return root;
+    root = provider.findRoot(lowered);
+    if (!root.empty())
+    {
+        debugf("%s: no folder %s, using %s as earlier versions did\n", label.c_str(),
+               remoteName.c_str(), lowered.c_str());
+        return root;
+    }
+    if (provider.hasFatalError())
+        return "";
+    return provider.ensureRoot(remoteName);
+}
+
+// ---------------------------------------------------------------------------
+// listEntry  — every side listed before anything is decided
+// ---------------------------------------------------------------------------
+// Fills allRelPaths with the files to decide.  False when no side could be
+// listed, which leaves nothing to do.
+// ---------------------------------------------------------------------------
+static bool listEntry(std::vector<Participant> &participants, const SyncEntry &entry,
+                      SyncSummary &summary, SyncUi &ui, std::set<std::string> &allRelPaths)
 {
     bool uploadOnly = (entry.direction == SYNC_UPLOAD_ONLY);
 
@@ -459,7 +699,7 @@ bool syncEntry(std::vector<Participant> &participants, Manifest &manifest,
             continue;
 
         // Resolve (and create if missing) the remote folder for this entry
-        p.root = provider.ensureRoot(entry.remoteName);
+        p.root = resolveRoot(provider, p.label, entry.remoteName);
         if (p.root.empty() && !entry.remoteName.empty())
         {
             if (provider.hasFatalError())
@@ -472,7 +712,7 @@ bool syncEntry(std::vector<Participant> &participants, Manifest &manifest,
         }
 
         printf("Listing %s:%s\n", p.label.c_str(), entry.remoteName.c_str());
-        if (!provider.list(p.root, p.files))
+        if (!provider.list(p.root, entry.filter, p.files))
         {
             // A folder that cannot be listed is left out, not treated as
             // empty — which would upload every local file over whatever is
@@ -515,13 +755,12 @@ bool syncEntry(std::vector<Participant> &participants, Manifest &manifest,
         anyListed = true;
     }
     if (!anyListed)
-        return !ui.cancelRequested();
+        return false;
 
     // Build the full set of relative paths to consider: everything local, plus
     // everything on a remote that is not only receiving.
     // The extension filter applies to every side, so a remote-only file it
     // excludes is not downloaded either.
-    std::set<std::string> allRelPaths;
     std::set<std::string> filtered;
     for (auto &f : entry.localFiles)
         (entry.filter.matches(f) ? allRelPaths : filtered).insert(f);
@@ -532,6 +771,28 @@ bool syncEntry(std::vector<Participant> &participants, Manifest &manifest,
     if (!filtered.empty())
         debugf("%d file(s) left out by the extension filter (%s)\n", (int)filtered.size(),
                entry.filter.describe().c_str());
+    return true;
+}
+
+// The sides still working, for the next file.
+static std::vector<Participant *> liveParticipants(std::vector<Participant> &participants)
+{
+    std::vector<Participant *> live;
+    for (auto &p : participants)
+        if (p.listed && !p.provider->hasFatalError())
+            live.push_back(&p);
+    return live;
+}
+
+// ---------------------------------------------------------------------------
+// syncEntry  — decide and carry out each file in turn
+// ---------------------------------------------------------------------------
+bool syncEntry(std::vector<Participant> &participants, Manifest &manifest,
+               const SyncEntry &entry, SyncSummary &summary, SyncUi &ui)
+{
+    std::set<std::string> allRelPaths;
+    if (!listEntry(participants, entry, summary, ui, allRelPaths))
+        return !ui.cancelRequested();
 
     for (auto &relPath : allRelPaths)
     {
@@ -540,18 +801,101 @@ bool syncEntry(std::vector<Participant> &participants, Manifest &manifest,
         if (ui.cancelRequested())
             break;
 
-        std::vector<Participant *> live;
-        for (auto &p : participants)
-            if (p.listed && !p.provider->hasFatalError())
-                live.push_back(&p);
+        std::vector<Participant *> live = liveParticipants(participants);
         if (live.empty())
             break;
 
-        if (!syncFile(live, manifest, relPath, entry.localBase + relPath, summary, ui))
+        FilePlan plan;
+        if (!decideFile(live, manifest, relPath, entry.localBase + relPath, entry.compareUpTo,
+                        summary, ui, plan))
             return false;
+        applyFile(plan, manifest, summary, ui);
     }
 
     return !ui.cancelRequested();
+}
+
+// ---------------------------------------------------------------------------
+// planEntry / applyEntryPlan  — the two passes of a review-first sync
+// ---------------------------------------------------------------------------
+// planEntry() lists every side and decides every file, conflicts and the
+// comparisons before them included, without transferring anything or writing
+// the manifest.  applyEntryPlan() then carries the plans out, unattended.
+// ---------------------------------------------------------------------------
+bool planEntry(std::vector<Participant> &participants, Manifest &manifest,
+               const SyncEntry &entry, EntryPlan &plan, SyncSummary &summary, SyncUi &ui)
+{
+    plan.entry = &entry;
+    plan.files.clear();
+    std::set<std::string> allRelPaths;
+    if (!listEntry(participants, entry, summary, ui, allRelPaths))
+        return !ui.cancelRequested();
+
+    for (auto &relPath : allRelPaths)
+    {
+        if (ui.cancelRequested())
+            break;
+        std::vector<Participant *> live = liveParticipants(participants);
+        if (live.empty())
+            break;
+
+        std::unique_ptr<FilePlan> file(new FilePlan);
+        if (!decideFile(live, manifest, relPath, entry.localBase + relPath, entry.compareUpTo,
+                        summary, ui, *file))
+            return false;
+        plan.files.push_back(std::move(file));
+    }
+    return !ui.cancelRequested();
+}
+
+void applyEntryPlan(EntryPlan &plan, Manifest &manifest, SyncSummary &summary, SyncUi &ui)
+{
+    for (auto &file : plan.files)
+    {
+        if (ui.cancelRequested())
+            break;
+        applyFile(*file, manifest, summary, ui);
+        file.reset(); // its compared copies are gone once it is done
+    }
+}
+
+PlanCounts countPlan(const EntryPlan &plan)
+{
+    PlanCounts counts;
+    for (auto &file : plan.files)
+    {
+        if (!file || file->kind != PLAN_SYNC)
+            continue;
+        if (file->source >= 0)
+            counts.downloads++;
+        for (SideAction action : file->actions)
+            if (action == SIDE_UPLOAD)
+                counts.uploads++;
+    }
+    return counts;
+}
+
+std::vector<std::string> planLines(const EntryPlan &plan)
+{
+    std::vector<std::string> lines;
+    for (auto &file : plan.files)
+    {
+        if (!file || file->kind != PLAN_SYNC)
+            continue;
+        std::vector<std::string> to;
+        for (size_t i = 0; i < file->actions.size(); i++)
+            if (file->actions[i] == SIDE_UPLOAD)
+                to.push_back(file->sides[i].p->label);
+        if (file->source < 0 && to.empty())
+            continue;
+        // The path on a line of its own: it can be any length.
+        lines.push_back("  " + file->relPath);
+        if (file->source >= 0)
+            lines.push_back("    from " + file->sides[file->source].p->label);
+        if (!to.empty())
+            lines.push_back("    to " + join(to));
+    }
+    return lines;
 }
 
 bool performSync(SyncProvider &provider, Manifest &manifest, const SyncEntry &entry,

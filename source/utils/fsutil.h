@@ -51,4 +51,8 @@ struct DownloadCheck
 bool finishDownload(FILE *fp, const std::string &tmpPath, const std::string &localPath,
                     const DownloadCheck &check);
 
+// Byte for byte: 1 when the two files are identical, 0 when they differ, -1
+// when either cannot be read (said through debugf()).
+int compareFiles(const std::string &a, const std::string &b);
+
 #endif

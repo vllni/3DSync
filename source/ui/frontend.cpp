@@ -1,11 +1,17 @@
 #include "frontend.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/iosupport.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <3ds.h>
 
+#include "../utils/cancel.h"
 #include "../utils/debug.h"
 #include "canvas.h"
 #include "logbuffer.h"
@@ -44,6 +50,9 @@ static bool g_cancel;           // START during a run
 static bool g_closing;          // the system asked the app to close
 static volatile bool g_workerDone;
 static u64 g_runStarted;
+static bool g_unattended;       // setUnattended(): sleep refused, lid watched
+static bool g_lidClosed;        // as last seen while unattended
+static bool g_ptmuOpen;         // ptm:u, open only while unattended
 
 static Canvas *g_top;
 static Canvas *g_bottom;
@@ -52,6 +61,41 @@ static TouchInput g_touch;
 // ---------------------------------------------------------------------------
 // stdout
 // ---------------------------------------------------------------------------
+// The 3dslink mirror, under g_logLock like the log.  libctru's own
+// link3dsStdio() would dup2 the socket over stdout and take it away from the
+// on-screen log, so the socket is fed from logWrite() instead.  It is
+// non-blocking: the UI thread takes g_logLock to draw, and a host that stops
+// reading must not freeze the screen.  What does not fit is dropped and
+// counted, and a dead connection is closed; both are reported by
+// disconnectHostLog(), as logWrite() cannot print.
+static int g_hostSock = -1;
+static size_t g_hostDropped;
+static int g_hostErrno;
+
+static void sendToHost(const char *ptr, size_t len)
+{
+    while (len > 0)
+    {
+        ssize_t n = send(g_hostSock, ptr, len, 0);
+        if (n > 0)
+        {
+            ptr += n;
+            len -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            g_hostDropped += len;
+            return;
+        }
+        g_hostErrno = n < 0 ? errno : 0;
+        g_hostDropped += len;
+        close(g_hostSock);
+        g_hostSock = -1;
+        return;
+    }
+}
+
 static ssize_t logWrite(struct _reent *r, void *fd, const char *ptr, size_t len)
 {
     (void)r;
@@ -59,8 +103,52 @@ static ssize_t logWrite(struct _reent *r, void *fd, const char *ptr, size_t len)
     LightLock_Lock(&g_logLock);
     g_log.append(ptr, len);
     debugLogAppend(ptr, len);
+    if (g_hostSock >= 0)
+        sendToHost(ptr, len);
     LightLock_Unlock(&g_logLock);
     return (ssize_t)len;
+}
+
+void connectHostLog()
+{
+    if (__3dslink_host.s_addr == 0)
+        return; // not started by 3dslink
+    int sock = link3dsConnectToHost(false, false);
+    if (sock < 0)
+    {
+        debugf("3dslink: no log server on the host (%d);\n"
+               "  start 3dslink with -s to receive the log\n",
+               sock);
+        return;
+    }
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0)
+    {
+        // Blocking would let a stalled host freeze the screen: go without.
+        debugf("3dslink: cannot make the log socket non-blocking: %s\n",
+               strerror(errno));
+        close(sock);
+        return;
+    }
+    LightLock_Lock(&g_logLock);
+    g_hostSock = sock;
+    LightLock_Unlock(&g_logLock);
+    printf("Log mirrored to the 3dslink host.\n");
+}
+
+void disconnectHostLog()
+{
+    LightLock_Lock(&g_logLock);
+    int sock = g_hostSock;
+    g_hostSock = -1;
+    size_t dropped = g_hostDropped;
+    int err = g_hostErrno;
+    LightLock_Unlock(&g_logLock);
+    if (sock >= 0)
+        close(sock);
+    if (dropped > 0)
+        debugf("3dslink: %u bytes of the log did not reach the host%s%s\n",
+               (unsigned)dropped, err ? ": " : "", err ? strerror(err) : "");
 }
 
 static devoptab_t g_logDevoptab;
@@ -113,10 +201,11 @@ static std::string g_drawnBottom;
 static std::string signature(const BottomModel &m)
 {
     char buf[256];
-    snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%u|%u|%d|%d|%u|%d|%lx|%u|%u|%u|%d|%d|%d|%d|%d|%u",
+    snprintf(buf, sizeof(buf), "%d|%d|%d|%d|%d|%u|%u|%d|%d|%d|%d|%d|%u|%lx|%u|%u|%u|%d|%d|%d|%d|%d|%u",
              m.mode,
              m.debugRun, m.starting, m.configLoaded, m.pathCount, m.elapsedSeconds, m.spinnerFrame,
-             m.cancelling, m.applyToAll, m.logKilobytes, m.logTrimmed,
+             m.cancelling, m.unattended, m.reviewDownloads, m.reviewUploads, m.applyToAll,
+             m.logKilobytes,
              (unsigned long)m.heldKeys, (unsigned)m.logFirst, (unsigned)m.logEnd,
              (unsigned)m.logTop, m.lastResultOk, m.logVisible, m.conflictPick,
              m.configIssueCount, m.configScroll,
@@ -126,8 +215,16 @@ static std::string signature(const BottomModel &m)
     std::string sides;
     for (auto &side : m.conflictSides)
         sides += side + "|";
+    // The picker's names are set when it opens and never change while shown,
+    // like the problem lines; the ticks and the highlight do.
+    char paths[48];
+    snprintf(paths, sizeof(paths), "%d|%d|%u|", m.pathSelected, m.pathPick,
+             (unsigned)m.pathNames.size());
+    std::string ticks;
+    for (bool on : m.pathOn)
+        ticks += on ? '1' : '0';
     return std::string(buf) + m.remotes + "|" + m.lastResult + "|" + m.provider + "|" +
-           m.entry + "|" + m.conflictPath + "|" + m.fileFilter + "|" + sides;
+           m.entry + "|" + m.conflictPath + "|" + m.fileFilter + "|" + sides + paths + ticks;
 }
 
 static void redraw(const BottomModel &m, const std::vector<Button> &buttons)
@@ -172,6 +269,8 @@ static const u32 SCROLL_KEYS = KEY_DUP | KEY_DDOWN | KEY_DLEFT | KEY_DRIGHT;
 static float g_circleCarry;
 static ScreenMode g_lastMode = SCREEN_MENU;
 
+static void watchLid(bool unattended);
+
 static bool frame(u32 &pressed)
 {
     pressed = 0;
@@ -192,6 +291,9 @@ static bool frame(u32 &pressed)
     }
     BottomModel m = g_shared;
     LightLock_Unlock(&g_stateLock);
+    // A few times a second is plenty for a lid, and it is a service call.
+    if (g_frame % 15 == 0 || !m.unattended)
+        watchLid(m.unattended);
 
     // The buttons are rebuilt every frame; a touch that began on a button of
     // another screen must not land on whatever took its place.
@@ -208,15 +310,15 @@ static bool frame(u32 &pressed)
     // there.
     u32 listKeys = conflictUsesList(m) ? (repeat & (KEY_DUP | KEY_DDOWN)) : 0;
     u32 scrollKeys = ((repeat & ~listKeys) | t.pressed) & SCROLL_KEYS;
-    long rows = 0;
+    long rows = 0, page = m.mode == SCREEN_PATHS ? PATH_LIST_ROWS : LOG_ROWS - 1;
     if (scrollKeys & KEY_DUP)
         rows -= 1;
     if (scrollKeys & KEY_DDOWN)
         rows += 1;
     if (scrollKeys & KEY_DLEFT)
-        rows -= LOG_ROWS - 1;
+        rows -= page;
     if (scrollKeys & KEY_DRIGHT)
-        rows += LOG_ROWS - 1;
+        rows += page;
     circlePosition circle;
     hidCircleRead(&circle);
     if (circle.dy > 30 || circle.dy < -30)
@@ -250,6 +352,26 @@ static bool frame(u32 &pressed)
         m.logTop = top;
         m.logVisible = CONFIG_ISSUE_ROWS;
     }
+    else if (m.mode == SCREEN_PATHS)
+    {
+        // Likewise the path picker, whose scroll controls move the highlight
+        // through the list; the strip shows where the list is.
+        if (t.dragging || rows != 0)
+        {
+            int pick = pathPickTo(m, (int)rows, t.dragging ? t.dragFraction : -1.0f);
+            if (pick != m.pathPick)
+            {
+                LightLock_Lock(&g_stateLock);
+                g_shared.pathPick = pick;
+                LightLock_Unlock(&g_stateLock);
+                m.pathPick = pick;
+            }
+        }
+        m.logFirst = 0;
+        m.logEnd = m.pathNames.size();
+        m.logTop = pathListFirst(m);
+        m.logVisible = PATH_LIST_ROWS;
+    }
     else
     {
         if (t.dragging)
@@ -258,7 +380,7 @@ static bool frame(u32 &pressed)
             g_scroll.scrollBy(g_log, rows);
     }
     g_scroll.update(g_log);
-    if (m.mode != SCREEN_CONFIG_ISSUES)
+    if (m.mode != SCREEN_CONFIG_ISSUES && m.mode != SCREEN_PATHS)
     {
         m.logFirst = g_log.firstRow();
         m.logEnd = g_log.endRow();
@@ -278,6 +400,16 @@ static bool frame(u32 &pressed)
 // ---------------------------------------------------------------------------
 // Setup
 // ---------------------------------------------------------------------------
+// What a file transfer polls on the worker thread (utils/cancel.h): START,
+// without the announcement WorkerSyncUi::cancelRequested() prints.
+static bool cancelPending()
+{
+    LightLock_Lock(&g_stateLock);
+    bool cancel = g_cancel;
+    LightLock_Unlock(&g_stateLock);
+    return cancel;
+}
+
 bool init()
 {
     gfxInit(GSP_RGB565_OES, GSP_RGB565_OES, false);
@@ -289,6 +421,7 @@ bool init()
     g_top = new Canvas(TOP_W, TOP_H);
     g_bottom = new Canvas(BOTTOM_W, BOTTOM_H);
     installStdout();
+    setTransferCancelCheck(cancelPending);
 
     u32 ignored;
     return frame(ignored);
@@ -296,6 +429,9 @@ bool init()
 
 void exit()
 {
+    if (g_ptmuOpen)
+        ptmuExit();
+    g_ptmuOpen = false;
     delete g_top;
     delete g_bottom;
     g_top = g_bottom = NULL;
@@ -311,6 +447,7 @@ void setMenuInfo(bool configLoaded, const std::string &remotes, int pathCount,
     g_shared.configLoaded = configLoaded;
     g_shared.remotes = remotes;
     g_shared.pathCount = pathCount;
+    g_shared.pathSelected = pathCount;
     g_shared.fileFilter = fileFilter;
     LightLock_Unlock(&g_stateLock);
 }
@@ -357,12 +494,78 @@ MenuChoice waitForMenu()
     {
         if (keys & KEY_A)
             return MENU_SYNC;
+        if (keys & KEY_B)
+            return MENU_REVIEW;
         if (keys & KEY_Y)
             return MENU_SYNC_DEBUG;
+        if (keys & KEY_X)
+            return MENU_PATHS;
         if (keys & KEY_START)
             return MENU_EXIT;
     }
     return MENU_EXIT;
+}
+
+void choosePaths(const std::vector<std::string> &names, const std::vector<std::string> &locals,
+                 std::vector<bool> &selected)
+{
+    LightLock_Lock(&g_stateLock);
+    g_shared.pathNames = names;
+    g_shared.pathLocals = locals;
+    g_shared.pathOn = selected;
+    g_shared.pathOn.resize(names.size(), true);
+    g_shared.pathPick = 0;
+    g_shared.mode = SCREEN_PATHS;
+    LightLock_Unlock(&g_stateLock);
+
+    // Only this thread changes the model while the picker is open, so the
+    // rows a key refers to are the ones the frame that read it showed.
+    u32 keys;
+    while (frame(keys))
+    {
+        LightLock_Lock(&g_stateLock);
+        BottomModel &m = g_shared;
+        int n = (int)m.pathOn.size(), pick = pathPickClamped(m);
+        bool done = (keys & KEY_B) != 0;
+        if (!done && (keys & K_LIST_ROWS))
+        {
+            // A tap on another row ticks it and moves the highlight there.
+            for (int i = 0; i < PATH_LIST_ROWS; i++)
+                if (keys & (K_LIST_ROW0 << i))
+                {
+                    int path = pathListFirst(m) + i;
+                    if (path < n)
+                    {
+                        m.pathPick = path;
+                        m.pathOn[path] = !m.pathOn[path];
+                    }
+                    break;
+                }
+        }
+        else if (!done && (keys & KEY_A) && n > 0)
+            m.pathOn[pick] = !m.pathOn[pick];
+        else if (!done && (keys & KEY_Y))
+        {
+            // "Select all", or "Clear all" once they all are.
+            bool all = true;
+            for (int i = 0; i < n; i++)
+                all = all && m.pathOn[i];
+            for (int i = 0; i < n; i++)
+                m.pathOn[i] = !all;
+        }
+        LightLock_Unlock(&g_stateLock);
+        if (done)
+            break;
+    }
+
+    LightLock_Lock(&g_stateLock);
+    selected = g_shared.pathOn;
+    int on = 0;
+    for (bool b : selected)
+        on += b ? 1 : 0;
+    g_shared.pathSelected = on;
+    g_shared.mode = SCREEN_MENU;
+    LightLock_Unlock(&g_stateLock);
 }
 
 // ---------------------------------------------------------------------------
@@ -399,7 +602,8 @@ static const int ANSWER_SKIP = -3;
 // Call with g_stateLock held.
 static void answerLocked(int answer)
 {
-    if (g_shared.mode != SCREEN_CONFLICT && g_shared.mode != SCREEN_SAVE_LOG)
+    if (g_shared.mode != SCREEN_CONFLICT && g_shared.mode != SCREEN_SAVE_LOG &&
+        g_shared.mode != SCREEN_REVIEW)
         return;
     g_answer = answer;
     g_shared.mode = SCREEN_RUNNING;
@@ -459,6 +663,12 @@ static void handleRunKeys(u32 keys)
         if (keys & KEY_A)
             answerLocked(1);
         else if (keys & KEY_B)
+            answerLocked(0);
+        break;
+    case SCREEN_REVIEW:
+        if (keys & KEY_A)
+            answerLocked(1);
+        else if (keys & (KEY_B | KEY_START))
             answerLocked(0);
         break;
     default:
@@ -562,13 +772,81 @@ void setLastResult(const std::string &text, bool ok)
     LightLock_Unlock(&g_stateLock);
 }
 
-bool askSaveDebugLog(unsigned kilobytes, bool trimmed)
+bool askSaveLog(unsigned kilobytes)
 {
     LightLock_Lock(&g_stateLock);
     g_shared.logKilobytes = kilobytes;
-    g_shared.logTrimmed = trimmed;
     LightLock_Unlock(&g_stateLock);
     return ask(SCREEN_SAVE_LOG) == 1;
+}
+
+bool askStartTransfers(int downloads, int uploads)
+{
+    LightLock_Lock(&g_stateLock);
+    g_shared.reviewDownloads = downloads;
+    g_shared.reviewUploads = uploads;
+    LightLock_Unlock(&g_stateLock);
+    return ask(SCREEN_REVIEW) == 1;
+}
+
+// Only the UI thread touches the screens, so the lid is watched from frame();
+// this only flips the switches the worker owns.
+void setUnattended(bool on)
+{
+    aptSetSleepAllowed(!on);
+    LightLock_Lock(&g_stateLock);
+    g_unattended = on;
+    g_shared.unattended = on;
+    LightLock_Unlock(&g_stateLock);
+}
+
+// gsp::Lcd is opened for the one call and closed again.  The system needs
+// that service itself, to dim the screens after a while without input among
+// other things: an app that kept a session open from start to exit froze the
+// whole console at the menu, HOME included.
+static void setBacklights(bool on)
+{
+    Result res = gspLcdInit();
+    if (R_FAILED(res))
+    {
+        debugf("gspLcdInit failed (0x%08lx), backlights left as they are\n", (unsigned long)res);
+        return;
+    }
+    if (on)
+        GSPLCD_PowerOnBacklight(GSPLCD_SCREEN_BOTH);
+    else
+        GSPLCD_PowerOffBacklight(GSPLCD_SCREEN_BOTH);
+    gspLcdExit();
+}
+
+// Called from frame(): dark screens while the lid is closed during an
+// unattended run, lit again when it opens or the run ends.  ptm:u, which
+// reads the lid, is held only for that run, for the same reason as gsp::Lcd.
+static void watchLid(bool unattended)
+{
+    if (unattended && !g_ptmuOpen)
+    {
+        Result res = ptmuInit();
+        g_ptmuOpen = R_SUCCEEDED(res);
+        if (!g_ptmuOpen)
+            debugf("ptmuInit failed (0x%08lx), the lid is not watched\n", (unsigned long)res);
+    }
+    else if (!unattended && g_ptmuOpen)
+    {
+        ptmuExit();
+        g_ptmuOpen = false;
+    }
+    bool closed = false;
+    if (g_ptmuOpen)
+    {
+        u8 open = 1;
+        if (R_SUCCEEDED(PTMU_GetShellState(&open)))
+            closed = (open == 0);
+    }
+    if (closed == g_lidClosed)
+        return;
+    g_lidClosed = closed;
+    setBacklights(!closed);
 }
 
 // ---------------------------------------------------------------------------

@@ -20,11 +20,11 @@ static const char *PROPFIND_BODY =
     "</d:prop></d:propfind>";
 
 WebDavRemote::WebDavRemote(const std::string &baseUrl, const std::string &user,
-                           const std::string &password, bool verifyTls)
+                           const std::string &password, const TlsTrust &trust)
     : _baseUrl(baseUrl), _user(user), _password(password), _fatalError(false),
       _noInfiniteDepth(false), _authMethods(CURLAUTH_ANY)
 {
-    _curl.setVerifyTls(verifyTls);
+    _curl.setTrust(trust);
     if (_baseUrl.empty() || _baseUrl[_baseUrl.size() - 1] != '/')
         _baseUrl += '/';
 
@@ -85,9 +85,14 @@ int WebDavRemote::_performWithRetry(FILE *uploadFile, long expectedStatus)
         long status = _curl.getStatusCode();
         _learnAuthMethods();
 
+        if (Curl::wasCancelled(curlRes))
+        {
+            debugf("  stopped by START: %s\n", _curl.getURL().c_str());
+            return curlRes;
+        }
         if (Curl::isCertificateError(curlRes))
         {
-            Curl::printCertificateHelp(displayName().c_str(), curlRes, true);
+            _curl.printCertificateHelp(displayName().c_str(), curlRes, true);
             _fatalError = true;
             return curlRes;
         }
@@ -154,7 +159,8 @@ bool WebDavRemote::connect()
 }
 
 bool WebDavRemote::_propfind(const std::string &path, const char *depth,
-                             std::vector<DavEntry> &out, std::string *rawBody)
+                             std::vector<DavEntry> &out, std::string *rawBody,
+                             long expectedStatus)
 {
     std::string depthHeader = std::string("Depth: ") + depth;
     struct curl_slist *headers = NULL;
@@ -175,7 +181,7 @@ bool WebDavRemote::_propfind(const std::string &path, const char *depth,
     _curl.setCustomRequest("PROPFIND");
     _curl.setPostData(PROPFIND_BODY);
 
-    int res = _performWithRetry();
+    int res = _performWithRetry(NULL, expectedStatus);
     long status = _curl.getStatusCode();
     std::string body = _curl.getResponse();
     curl_slist_free_all(headers);
@@ -257,6 +263,20 @@ std::string WebDavRemote::ensureRoot(const std::string &remoteName)
     return root;
 }
 
+// A Depth 0 PROPFIND: 207 if the collection is there, 404 if not, which is
+// an answer here rather than an error.
+std::string WebDavRemote::findRoot(const std::string &remoteName)
+{
+    std::string root = normalizeRemotePath(remoteName);
+    if (root.empty() || _collections.count(root))
+        return root;
+    std::vector<DavEntry> entries;
+    if (!_propfind(root, "0", entries, NULL, 404))
+        return "";
+    _collections.insert(root);
+    return root;
+}
+
 bool WebDavRemote::_listDepthOne(const std::string &root, const std::string &prefix,
                                  std::map<std::string, RemoteFileInfo> &out)
 {
@@ -284,14 +304,16 @@ bool WebDavRemote::_listDepthOne(const std::string &root, const std::string &pre
         info.id = childPath;
         info.relPath = childRel;
         info.tag = entry.tag;
+        info.size = entry.size;
         out[childRel] = info;
     }
     return true;
 }
 
-bool WebDavRemote::list(const std::string &root,
+bool WebDavRemote::list(const std::string &root, const ExtensionFilter &filter,
                         std::map<std::string, RemoteFileInfo> &out)
 {
+    (void)filter; // every file costs the same here, filtered or not
     if (!_noInfiniteDepth)
     {
         std::vector<DavEntry> entries;
@@ -311,6 +333,7 @@ bool WebDavRemote::list(const std::string &root,
                 info.id = root + entry.relPath;
                 info.relPath = entry.relPath;
                 info.tag = entry.tag;
+                info.size = entry.size;
                 out[entry.relPath] = info;
             }
             return true;
@@ -346,7 +369,8 @@ bool WebDavRemote::download(const RemoteFileInfo &file, const std::string &local
     if (res != 0)
     {
         fclose(fp);
-        printf("WebDAV: download failed for %s\n", file.id.c_str());
+        if (!Curl::wasCancelled(res)) // START: the engine says so
+            printf("WebDAV: download failed for %s\n", file.id.c_str());
         debugf("  %d for %s\n", res, _curl.getURL().c_str());
         // A server error page was streamed into the temp file.
         debugFileBody("  error body", tmpPath);
@@ -404,7 +428,8 @@ bool WebDavRemote::upload(const std::string &root, const std::string &relPath,
 
     if (res != 0)
     {
-        printf("WebDAV: upload failed for %s\n", remotePath.c_str());
+        if (!Curl::wasCancelled(res)) // START: the engine says so
+            printf("WebDAV: upload failed for %s\n", remotePath.c_str());
         debugf("  PUT of %s returned %d\n", tmpPath.c_str(), res);
         return false;
     }

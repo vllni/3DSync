@@ -26,6 +26,7 @@ Full credit to [Kyraminol](https://github.com/Kyraminol) for the original projec
 3. [Install 3DSync](#installation), most easily through Universal-Updater.
 4. Launch 3DSync and press **A** (or tap **Sync now**) to sync all configured
    paths, or **Y** to sync with [debug output](#debug-mode). **START** exits.
+   To leave some paths out, tap **PATHS** on the menu (or press **X**) first.
 
 ### Controls
 
@@ -35,10 +36,12 @@ label says which, so either works:
 
 | Where | Buttons |
 |---|---|
-| Menu | **A** sync, **Y** sync with debug output, **START** exit |
-| During a sync | **START** stops after the current file |
+| Menu | **A** sync, **B** review first (see below), **Y** sync with debug output, **X** (or tap **PATHS**) choose paths, **START** exit |
+| Choosing paths | Tap a path to tick or untick it, or move with **D-pad ↑/↓** and press **A**. **Y** ticks all (or clears all), **B** goes back. The choice lasts until 3DSync is closed; a remote that none of the ticked paths go to is not connected |
+| During a sync | **START** stops, the file being transferred included |
+| Review first, before the transfers | **A** start them, **B** or **START** cancel: nothing is transferred |
 | Conflict | The versions that changed are listed; **A** keeps the highlighted one (the 3DS's at first). Tap a version, or move to it with **R** or **D-pad ↑/↓**. **X** skips the file, **L** applies the answer to every remaining conflict, **START** stops. The log still scrolls with ←/→, the Circle Pad and the scroll strip |
-| End of a debug run | **A** save the log, **B** discard it |
+| End of a run | **A** save its log, **B** discard it |
 | Problems in 3DSync.ini, at startup | **A** continue to the menu, **START** exit; the list scrolls like the log |
 
 The log can be scrolled at any time, including while a sync is running:
@@ -46,6 +49,24 @@ The log can be scrolled at any time, including while a sync is running:
 **Circle Pad**, or the ▲/▼ buttons and the scroll bar on the right of the
 touch screen. While you are scrolled up, new output does not move the text;
 scroll back to the bottom and the log follows it again.
+
+### Review first
+
+A normal sync deals with each file in turn, so a conflict can come up between
+two long transfers and you have to keep an eye on it. **B** on the menu splits
+the run in two:
+
+1. 3DSync lists every remote and decides every file, asking every conflict as
+   it goes (the [check for identical files](#conflicts-that-are-the-same-file)
+   runs first, so only real differences are asked). Nothing is transferred yet.
+2. The log lists every file it will download or upload, and the bottom screen
+   asks once whether to start.
+3. The transfers then run without another question. You can close the lid:
+   the screens go dark and the sync keeps going, which a normal sync does not
+   (the console sleeps and drops Wi-Fi). **START** still stops it.
+
+A save you play between the review and its transfer is left alone and named in
+the summary, so a review never overwrites newer progress.
 
 ---
 
@@ -110,6 +131,31 @@ Dropbox app.
 
 ### Google Drive
 
+The configurator logs in with 3DSync's own Google client, so there is nothing
+to set up in Google Cloud (3DSync 0.9.0 or newer):
+
+```ini
+[GoogleDrive]
+RefreshToken=<refresh token from configurator>
+Folder.saves=<Drive folder chosen for [Paths] saves>   ; optional, one per path
+```
+
+3DSync then sees only what it creates itself and what you choose in the
+configurator: in its second step, choose the Drive folder for a path, then the
+saves already in it. A path without a `Folder.` line gets a folder of its own
+in My Drive, named after the path. A save another device adds to a chosen
+folder later is invisible to 3DSync until you add it the same way (**Add
+saves**); the file on the SD card does not change for that. Google keeps
+these choices, and the 3DS refreshes its login through
+`https://3dsync.vllni.dev`, which adds 3DSync's client secret and passes
+nothing else on.
+
+If an app on another device keeps creating new files in a Drive folder, an
+emulator saving there for instance, use **expert mode** instead: your own Google
+Cloud client, with access to your whole Drive (see
+[Google Drive App Setup](#google-drive-app-setup)). It works with every 3DSync
+version:
+
 ```ini
 [GoogleDrive]
 ClientId=<OAuth client ID>
@@ -118,7 +164,8 @@ RefreshToken=<refresh token from configurator>
 FolderId=<optional root folder ID>
 ```
 
-`FolderId` restricts all Drive operations to one folder. Leave it out to use Drive root.
+`FolderId` is the folder the paths' folders are created in. Leave it out to
+use My Drive. `Folder.` lines work here too.
 
 ### SMB file server (NAS, Windows share)
 
@@ -146,7 +193,9 @@ Password=<password>
 Path=                     ; optional base directory
 TLS=try                   ; none | try | require | implicit
 Mode=passive              ; passive | active
-VerifyTLS=                ; optional, false for a self-signed certificate
+PinnedKey=                ; optional, see "Server certificates"
+CACert=                   ; optional, see "Server certificates"
+VerifyTLS=                ; optional, false: don't check the certificate
 ```
 
 `TLS=try` (the default) encrypts the session when the server offers `AUTH TLS`
@@ -181,6 +230,9 @@ SFTP is **not** supported: the 3DS build of libcurl has no libssh2.
 Url=https://nas.example/remote.php/dav/files/username/
 User=<username>
 Password=<app password>
+PinnedKey=                ; optional, see "Server certificates"
+CACert=                   ; optional, see "Server certificates"
+VerifyTLS=                ; optional, false: don't check the certificate
 ```
 
 Works with Nextcloud/ownCloud and any NAS with WebDAV enabled. Use an app
@@ -196,10 +248,37 @@ check stops that remote with an explanation instead of connecting anyway.
 - **The 3DS clock** matters: a date that was never set makes every certificate
   look not yet valid. The message shows the date the 3DS has.
 - **A server with its own certificate** — most NAS out of the box — fails the
-  check. Add `VerifyTLS=false` to that `[WebDAV]` or `[FTP]` section (the
-  configurator has a checkbox for it). The connection is still encrypted, but
-  no longer protected against someone on the network posing as the server.
-  Dropbox and Google Drive always check.
+  check. Tell 3DSync what to trust instead, in that `[WebDAV]` or `[FTP]`
+  section; the configurator's *Server certificate* choice writes each of these.
+  Dropbox and Google Drive always check against the public roots.
+
+  - `PinnedKey=` — **a self-signed certificate**, or a server reached by its IP
+    address. The SHA-256 of the server's public key: exactly that key is
+    accepted, whoever signed the certificate and whatever name it carries. To
+    find it, sync once: the 3DS shows the key the server presented, in two
+    lines to write after `PinnedKey=` as one, and a saved log keeps it. Chrome
+    shows it too (the padlock → certificate → *SHA-256 fingerprint, Public
+    key*), and so does
+    `openssl s_client -connect nas:443 </dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256`.
+    Hex with or without colons and curl's `sha256//<base64>` are all read; put
+    a comma between two keys to accept both while a server changes its key.
+    The pin stays valid as long as the server keeps its key, which many
+    renewals do. A *certificate's* SHA-256 fingerprint (what Firefox shows)
+    works too, but changes with every renewal.
+  - `CACert=` — **a home or router CA** that signs your servers' certificates.
+    The CA's certificate, as base64 on one line (several separated by commas);
+    the configurator writes it from the `.pem` file, so nothing else has to be
+    copied to the SD card. That remote then trusts only these CAs, not the
+    public roots, and the server's certificate must still name the host
+    3DSync connects to. Survives every renewal of the server's certificate.
+  - `VerifyTLS=false` — don't check at all. The connection is still encrypted,
+    but no longer protected against someone on the network posing as the
+    server, who would then see the password and every file.
+
+  A `PinnedKey=` or `CACert=` that cannot be read is reported at startup, and
+  the remote is left out until it is fixed; it never falls back to not
+  checking. With both, `PinnedKey=` alone decides. Either one overrides
+  `VerifyTLS=false`.
 
 ### Several remotes
 
@@ -256,7 +335,8 @@ that remote as new, so its first sync compares every file again.
 On startup 3DSync checks the file, and if something is wrong it lists every
 problem, with what to do, before the main menu: a remote missing a setting
 (`[SMB]` without `Share=`), a remote with no login, a misspelled remote type, a
-`Role=`, `Only=`, `TLS=` or `VerifyTLS=` that does not make sense, a
+`Role=`, `Only=`, `TLS=`, `VerifyTLS=`, `PinnedKey=` or `CACert=` that does
+not make sense, a
 `[Filter]` line naming no configured path, a password sealed on another
 console, a credential that could not be sealed (written on more than one line,
 or too long), or a line the file cannot be read at. Press **A** to continue anyway
@@ -341,6 +421,9 @@ Backup=/3ds/MyGame
 ```
 
 - **RemoteName** is the folder on the remote (use `/` for nesting, e.g. `roms/nds`). It is also the name `Only=` refers to.
+  The folder keeps the spelling you write (`GBA=` syncs with `/GBA`), while `Only=` and `[Filter]` match the name in any case.
+  Versions before this one lowercased it; on a server that tells `GBA` from `gba` (FTP, WebDAV, some SMB servers),
+  3DSync keeps using an existing `gba` folder as long as there is no `GBA`.
 - **LocalPath** is the absolute path on the SD card.
 - Bidirectional entries use a **manifest** (`/3ds/3DSync/manifest.json`) to detect which side changed.
 - Upload-only entries push the local file to every remote taking part and never download.
@@ -401,8 +484,8 @@ If more than one side changed the file, one prompt lists them all.
 
 "Changed" means the local mtime/size, or the remote tag, differs from the last manifest entry.  
 On the first sync of a file (no manifest entry yet), a file on one side only is copied to the
-others. A file already on both is a conflict, unless Google Drive or Dropbox can prove it holds
-the same bytes as the 3DS.
+others. A file already on both is a conflict, unless the remote holds the same bytes as the 3DS
+(see [Conflicts that are the same file](#conflicts-that-are-the-same-file)).
 
 A remote file whose name could reach outside the synced folder (one with a `..`
 segment, an empty segment or a backslash) is never downloaded or compared. The
@@ -422,6 +505,29 @@ MD5 and a Dropbox content hash respectively, both computable on the 3DS — so a
 save whose mtime never moves (some emulators never update it) is still detected,
 and a remote that already holds the same bytes as the 3DS is not a conflict.
 On SMB, FTP and WebDAV an unchanged mtime *and* size is taken as unchanged.
+
+### Conflicts that are the same file
+
+A conflict is often no conflict at all: the same save reached both sides
+separately, say a remote added with the saves already on it, or a file copied
+back by hand. Google Drive and Dropbox prove that with their content hash.
+SMB, FTP and WebDAV cannot, so before asking, 3DSync downloads the remote copy
+and compares it with the 3DS's byte for byte. If they match, nothing is asked
+and nothing is copied. A different size settles it without a download. If they
+differ and you keep the remote's version, the copy already fetched is used, so
+the file is not downloaded twice.
+
+Comparing costs one download per conflicting file, so it is limited by size:
+
+```ini
+[Sync]
+CompareUpTo=4096         ; KB, the default (4 MB); 0 = no limit
+CompareConflicts=false   ; never compare: every such conflict is asked about
+```
+
+A larger file is asked about as before. Saves are almost always far below 4 MB.
+With `0` every conflicting file is compared, however large: on a slow server a
+ROM can take minutes, though START stops it.
 
 ### Subfolder structure on the remote
 
@@ -496,12 +602,16 @@ The rest is not filtered — a debug run prints one line per file examined. The
 log on the top screen can be scrolled back while the run is going (see
 [Controls](#controls)), but for a bug report a file beats a photo.
 
-So a debug run does not leave it at the screen: when the sync ends, 3DSync
-offers to write everything it printed to the SD card as
-`/3ds/3DSync/logs/debug-<date>-<time>.log`. Press **A** to save it or **B** to
-discard it. That file is the whole run, colour codes removed and secrets masked
-— attach it to the issue instead of photographing the screen. A very long run
-keeps its beginning and its end and notes in the middle how much was dropped.
+So a run does not leave it at the screen: when the sync ends, 3DSync offers to
+write everything it printed to the SD card, as
+`/3ds/3DSync/logs/debug-<date>-<time>.log` after a debug run and
+`sync-<date>-<time>.log` after a normal one. Press **A** to save it or **B** to
+discard it. That file is the whole run, however long, colour codes removed and
+secrets masked — attach it to the issue instead of photographing the screen.
+It is written as the run goes (as `…log.part`, deleted if you discard it), so
+if 3DSync crashes, the log up to that point is still on the card. A normal
+run's log holds only what the screen showed; for a report, a debug run says far
+more.
 
 The log holds the same text the screen did, which includes the local paths you
 sync. Worth a look before sharing it, and it stays on your SD card until you
@@ -513,6 +623,8 @@ report.
 ---
 
 ## Google Drive App Setup
+
+Only needed for expert mode; the configurator's default needs none of this.
 
 1. Go to [Google Cloud Console](https://console.cloud.google.com/).
 2. Create a project, enable the **Google Drive API**.
@@ -568,4 +680,30 @@ table, manifest persistence and migration, content hashing, and each remote's
 response parsing driven by recorded server responses. They run on every pull
 request. `libmbedtls-dev` enables the hashing tests; without it the rest still
 run and the runner says what it skipped.
+
+The website has its own tests, run with Node:
+
+```bash
+node --test tests/configurator/*.test.js   # reading and writing 3DSync.ini
+node --test tests/worker/*.test.mjs        # which file the site serves
+```
+
+## Website
+
+The configurator and the Universal-Updater store at
+[3dsync.vllni.dev](https://3dsync.vllni.dev/) are the files in `docs/`, plus a
+store feed, icon sheet and QR code generated from the GitHub releases. The
+`Pages` workflow builds them on every release and every change to `docs/`, and
+deploys them to a Cloudflare Worker (`worker/`) that serves each file at its
+exact address. The address matters: `configurator.html` is the redirect URI
+registered for the Google and Dropbox sign-ins, so it must never be renamed or
+redirected.
+
+To look at the site locally, open `docs/index.html` in a browser, or serve
+`docs/` the way the Worker does:
+
+```bash
+mkdir -p _site && cp -r docs/. _site/
+cd worker && npx wrangler@4.151.2 dev
+```
 

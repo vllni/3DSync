@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "azahar": {
+      "command": "mcp-azahar",
+      "args": ["serve"]
+    }
+  }
+}

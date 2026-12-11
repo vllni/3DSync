@@ -14,3 +14,13 @@ output/
 
 # Host test build output
 tests/build/
+
+# The site as pages.yml builds it, and wrangler's local state
+_site/
+worker/.wrangler/
+worker/node_modules/
+worker/.dev.vars
+
+# The emulated SD card of the devcontainer's Azahar
+testinfra/emulator/sdmc/*
+!testinfra/emulator/sdmc/.gitkeep

@@ -40,7 +40,7 @@ public:
     bool connect() override { return ensureToken(); }
     bool hasFatalError() const override;
     std::string ensureRoot(const std::string &remoteName) override;
-    bool list(const std::string &root,
+    bool list(const std::string &root, const ExtensionFilter &filter,
               std::map<std::string, RemoteFileInfo> &out) override;
     bool download(const RemoteFileInfo &file, const std::string &localPath) override;
     bool upload(const std::string &root, const std::string &relPath,
@@ -49,11 +49,18 @@ public:
     // Drive tags are MD5 checksums, so a local MD5 is directly comparable.
     std::string localTag(const std::string &localPath) override;
     std::string serverTime() const override { return _lastServerTime; }
+    bool hasLegacyUpload(const std::string &remoteName) const override;
     bool legacyUpload(const std::string &localBase, const std::string &remoteName,
                       const std::vector<std::string> &files, SyncUi &ui) override;
 
     // Ensures the access token is valid; call once before any sync operations.
     bool ensureToken();
+
+    // Folder.<name>= from the INI: entry name (lowercased) -> the Drive folder
+    // chosen for it in the configurator.  ensureRoot() returns such a folder
+    // as it is, with no lookup by name above it, and legacyUpload() leaves
+    // such an entry to the n-way sync, which uploads into it.
+    void setPathFolders(const std::map<std::string, std::string> &folders) { _pathFolders = folders; }
 
     // Legacy flat-name upload (unchanged behaviour).  ui is asked between
     // files whether the user has cancelled.
@@ -96,8 +103,12 @@ private:
     int         _uploadCount;
     Curl        _curl;
     std::map<std::string, std::string> _folderCache;
+    std::map<std::string, std::string> _pathFolders;
 
     bool        _refreshAccessToken();
+    // A folder chosen for an entry: "" with a red line when it can no longer
+    // be used (deleted, trashed, not shared with 3DSync any more).
+    std::string _checkChosenFolder(const std::string &remoteName, const std::string &folderId);
     bool        _fatalError;
     // Find or create a single folder segment; returns folder ID or "".
     std::string _findOrCreateFolder(const std::string &name, const std::string &parentId);

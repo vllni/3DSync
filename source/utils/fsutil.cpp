@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <vector>
 
 const char *BACKUP_SUFFIX = ".3dsbak";
 
@@ -61,9 +62,17 @@ FILE *openTempFor(const std::string &localPath, std::string &tmpPathOut)
 bool replaceLocalFile(const std::string &tmpPath, const std::string &localPath)
 {
     std::string bakPath = localPath + BACKUP_SUFFIX;
-    bool hadExisting = (rename(localPath.c_str(), bakPath.c_str()) == 0);
-    if (!hadExisting && errno != ENOENT)
-        debugErrno("parking the existing file as .3dsbak", localPath);
+    // Asked with stat() rather than read from rename()'s errno: the SD card's
+    // devoptab passes some FS results through untranslated (0xC82047EF for a
+    // missing source in Azahar), so "nothing there yet" read as a failure.
+    struct stat st = {};
+    bool hadExisting = false;
+    if (stat(localPath.c_str(), &st) == 0)
+    {
+        hadExisting = (rename(localPath.c_str(), bakPath.c_str()) == 0);
+        if (!hadExisting)
+            debugErrno("parking the existing file as .3dsbak", localPath);
+    }
 
     if (rename(tmpPath.c_str(), localPath.c_str()) != 0)
     {
@@ -225,4 +234,42 @@ bool finishDownload(FILE *fp, const std::string &tmpPath, const std::string &loc
         return false;
     }
     return replaceLocalFile(tmpPath, localPath);
+}
+
+int compareFiles(const std::string &a, const std::string &b)
+{
+    FILE *fa = fopen(a.c_str(), "rb");
+    if (!fa)
+    {
+        debugErrno("opening to compare", a);
+        return -1;
+    }
+    FILE *fb = fopen(b.c_str(), "rb");
+    if (!fb)
+    {
+        debugErrno("opening to compare", b);
+        fclose(fa);
+        return -1;
+    }
+
+    static const size_t CHUNK = 16 * 1024;
+    std::vector<char> bufA(CHUNK), bufB(CHUNK);
+    int result = 1;
+    while (result == 1)
+    {
+        size_t na = fread(&bufA[0], 1, CHUNK, fa);
+        size_t nb = fread(&bufB[0], 1, CHUNK, fb);
+        if (na != nb || memcmp(&bufA[0], &bufB[0], na) != 0)
+            result = 0;
+        else if (na < CHUNK)
+            break; // both ended here
+    }
+    if (ferror(fa) || ferror(fb))
+    {
+        debugf("reading %s or %s to compare failed\n", a.c_str(), b.c_str());
+        result = -1;
+    }
+    fclose(fa);
+    fclose(fb);
+    return result;
 }

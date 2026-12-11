@@ -113,16 +113,19 @@ $(function () {
     // The inputs of each form, saved with the remote so it can be edited again.
     const FORM_FIELDS = {
         dropbox: ['dropbox-expert-mode', 'dropbox-client-id'],
-        googledrive: ['gdrive-client-id', 'gdrive-client-secret', 'gdrive-folder-id'],
+        googledrive: ['gdrive-expert-mode', 'gdrive-client-id', 'gdrive-client-secret', 'gdrive-folder-id'],
         smb: ['smb-server', 'smb-share', 'smb-user', 'smb-password', 'smb-domain', 'smb-path'],
-        ftp: ['ftp-host', 'ftp-port', 'ftp-user', 'ftp-password', 'ftp-path', 'ftp-tls', 'ftp-mode', 'ftp-insecure'],
-        webdav: ['webdav-url', 'webdav-user', 'webdav-password', 'webdav-insecure']
+        ftp: ['ftp-host', 'ftp-port', 'ftp-user', 'ftp-password', 'ftp-path', 'ftp-tls', 'ftp-mode', 'ftp-cert',
+            'ftp-pinned-key', 'ftp-ca-cert'],
+        webdav: ['webdav-url', 'webdav-user', 'webdav-password', 'webdav-cert', 'webdav-pinned-key',
+            'webdav-ca-cert']
     };
 
     // What the steps build, and what the file is written from (IniFile in
     // inifile.js describes it): config.remotes as they are saved in step 1,
     // folders and file types as step 2 confirms them.
-    let config = { remotes: [], folders: [], filter: '', extras: [] };
+    let config = { remotes: [], folders: [], filter: '', sync: { compare: true, compareUpTo: '', other: [] },
+        extras: [] };
     let draft = null;
     let draftSnapshot = '';
     let nextUid = 1;
@@ -134,7 +137,12 @@ $(function () {
         let f = remote.fields;
         switch (remote.type) {
             case 'dropbox': return remote.auth ? 'Logged in' : 'Not logged in';
-            case 'googledrive': return f['gdrive-folder-id'] ? 'Folder ' + f['gdrive-folder-id'] : 'My Drive';
+            case 'googledrive':
+                if (!f['gdrive-expert-mode']) {
+                    let chosen = Object.keys(remote.driveFolders || {}).length;
+                    return chosen ? chosen + ' Drive folder' + (chosen === 1 ? '' : 's') + ' chosen' : 'Logged in';
+                }
+                return f['gdrive-folder-id'] ? 'Own client — folder ' + f['gdrive-folder-id'] : 'Own client — My Drive';
             case 'smb': return '\\\\' + f['smb-server'] + '\\' + f['smb-share']
                 + (f['smb-path'] ? '\\' + f['smb-path'].replace(/\//g, '\\') : '');
             case 'ftp': return f['ftp-host'] + (f['ftp-port'] ? ':' + f['ftp-port'] : '')
@@ -207,6 +215,7 @@ $(function () {
         $('#test-result-' + type).removeClass('ok fail unknown').empty();
         $('#login-status-' + type).removeClass('ok fail unknown').empty();
         $('#gdrive-json-status').empty();
+        $('#' + type + '-ca-status').removeClass('fail').empty();
     }
 
     function loadFields(type, fields) {
@@ -221,7 +230,8 @@ $(function () {
     function openEditor(type, remote) {
         if (editorDirty() && !confirm('Discard the changes to ' + $('#remote-editor-title').text() + '?')) return;
         draft = remote ? $.extend(true, {}, remote)
-            : { uid: nextUid++, type: type, label: '', role: 'sync', fields: {}, auth: null, excluded: {}, isNew: true };
+            : { uid: nextUid++, type: type, label: '', role: 'sync', fields: {}, auth: null, excluded: {},
+                driveFolders: {}, isNew: true };
         resetForm(type);
         if (remote) {
             loadFields(type, remote.fields);
@@ -239,6 +249,7 @@ $(function () {
             $('#' + IniFile.INI_FIELDS[type][key]).attr('placeholder', sealed ? SEALED_NOTE : null);
         });
         $('#dropbox-expert-panel').toggle($('#dropbox-expert-mode').prop('checked'));
+        showGoogleMode();
         $('#remote-label').val(draft.label);
         setFieldError($('#remote-label'), null);
         $('#remote-role').val(draft.role);
@@ -246,6 +257,7 @@ $(function () {
         updateLabelHint();
         updateFtpNote();
         updateWebdavNote();
+        if (type === 'ftp' || type === 'webdav') updateCertPanel(type);
         renderLoginStatus();
 
         $('#remote-editor-title').text(remote ? 'Edit ' + displayName(remote) : 'New ' + TYPES[type].name + ' remote');
@@ -429,6 +441,9 @@ $(function () {
             if (f.filter) folderFilters[f.name.toLowerCase()] = f.filter;
         });
         $('#file-filter').val(config.filter);
+        $('#compare-conflicts').prop('checked', config.sync.compare !== false);
+        $('#compare-up-to').val(config.sync.compareUpTo);
+        updateCompareUpTo();
         M.updateTextFields();
         renderRemotes();
         renderRouting();
@@ -534,6 +549,7 @@ $(function () {
             return;
         }
         draft.auth = { clientId: login.clientId, clientSecret: login.clientSecret || '', refreshToken: result.token };
+        if (login.shared) draft.auth.shared = true;
         renderLoginStatus();
         $('#remote-editor-hint').text('').removeClass('warn');
     }
@@ -564,6 +580,7 @@ $(function () {
     }
 
     async function exchangeGoogleCode(code, login) {
+        if (login.shared) return exchangeSharedGoogleCode(code, login);
         try {
             let response = await fetch('https://oauth2.googleapis.com/token', {
                 method: 'POST',
@@ -588,6 +605,33 @@ $(function () {
         } catch (e) {
             console.error('Token exchange failed:', e);
             return { error: 'Could not reach Google to finish the login. Please try again.' };
+        }
+    }
+
+    // 3DSync's own client: the same exchange, through the Worker, which adds
+    // the secret.  It answers like Google, with refusals of its own in the
+    // same shape.
+    async function exchangeSharedGoogleCode(code, login) {
+        try {
+            let response = await fetch('/api/google/token', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    grant_type: 'authorization_code',
+                    code: code,
+                    code_verifier: login.verifier,
+                    redirect_uri: redirectUri()
+                })
+            });
+            let data = {};
+            try { data = await response.json(); } catch (e) { /* not JSON */ }
+            if (data.refresh_token) return { token: data.refresh_token };
+            console.error('No refresh_token in response:', data);
+            return { error: 'Google refused the login (' + (data.error_description || data.error
+                || 'HTTP ' + response.status) + ').' };
+        } catch (e) {
+            console.error('Token exchange failed:', e);
+            return { error: 'Could not reach 3DSync to finish the login. Please try again.' };
         }
     }
 
@@ -680,6 +724,36 @@ $(function () {
         }
     });
 
+    // --- Google Drive: 3DSync's own client, or the user's (expert mode) ---
+    // 3DSync's client is a web-application client whose secret only the
+    // site's Worker holds: the login code and every refresh go through
+    // /api/google/token, and the scope is drive.file, so 3DSync sees only what
+    // is chosen in the Picker (step 2) and what it creates itself.  Expert mode
+    // is the user's own client with the whole Drive, exchanged right here.
+    const SHARED_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+    const OWN_SCOPE = 'https://www.googleapis.com/auth/drive';
+    // { clientId, appId, pickerKey } from the Worker, or null where there is
+    // none (the page opened from disk, or the Worker not set up).
+    const googleShared = fetch('/api/google/config', { cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (c) { return c && c.clientId ? c : null; })
+        .catch(function () { return null; });
+
+    function googleExpert() {
+        return $('#gdrive-expert-mode').prop('checked');
+    }
+
+    function showGoogleMode() {
+        let expert = googleExpert();
+        $('#gdrive-expert-panel').toggle(expert);
+        $('#gdrive-shared-intro, #gdrive-tip-shared').toggle(!expert);
+    }
+
+    $('#gdrive-expert-mode').on('change', function () {
+        showGoogleMode();
+        M.updateTextFields();
+    });
+
     // --- Google Drive: import client_secret.json ---
     $('#gdrive-json-import').on('change', function (e) {
         let file = e.target.files[0];
@@ -709,19 +783,34 @@ $(function () {
     $('#gdrive-login').on('click', async function (e) {
         e.preventDefault();
         if (!draft) return;
+        let expert = googleExpert();
         let clientId = $('#gdrive-client-id').val().trim();
         let clientSecret = $('#gdrive-client-secret').val().trim();
-        setFieldError($('#gdrive-client-id'), clientId ? null : 'Required');
-        setFieldError($('#gdrive-client-secret'), clientSecret ? null : 'Required');
-        if (!clientId || !clientSecret) return;
+        if (expert) {
+            setFieldError($('#gdrive-client-id'), clientId ? null : 'Required');
+            setFieldError($('#gdrive-client-secret'), clientSecret ? null : 'Required');
+            if (!clientId || !clientSecret) return;
+        }
 
+        // Opened before anything is awaited, or the browser blocks it.
         let popup = openLoginPopup('googledrive');
         if (!popup) return;
+        if (!expert) {
+            let shared = await googleShared;
+            if (!shared) {
+                popup.close();
+                showLogin('googledrive', 'fail', 'Logging in with 3DSync\'s own client is not available here right '
+                    + 'now. Try again later, or use expert mode with a client of your own.');
+                return;
+            }
+            clientId = shared.clientId;
+            clientSecret = '';
+        }
         let state = generateCodeVerifier();
         let codeVerifier = generateCodeVerifier();
         pendingLogins[state] = {
             provider: 'googledrive', uid: draft.uid, verifier: codeVerifier,
-            clientId: clientId, clientSecret: clientSecret
+            clientId: clientId, clientSecret: clientSecret, shared: !expert
         };
         let codeChallenge = await generateCodeChallenge(codeVerifier);
         showLogin('googledrive', 'busy', 'Log in in the window that opened…');
@@ -731,7 +820,7 @@ $(function () {
             + '?client_id=' + encodeURIComponent(clientId)
             + '&redirect_uri=' + encodeURIComponent(redirectUri())
             + '&response_type=code'
-            + '&scope=' + encodeURIComponent('https://www.googleapis.com/auth/drive')
+            + '&scope=' + encodeURIComponent(expert ? OWN_SCOPE : SHARED_SCOPE)
             + '&access_type=offline'
             + '&prompt=' + encodeURIComponent('select_account consent')
             + '&state=' + encodeURIComponent(state)
@@ -875,6 +964,79 @@ $(function () {
         return pairs.filter(function (p) { return p[1] !== ''; });
     }
 
+    // --- Server certificate (WebDAV, FTP) ---
+    // One select says what to trust; only its mode's line is written, so the
+    // 3DS never sees two that disagree.  A CA file is read in the tab and
+    // written into the INI as base64 (CACert=), never uploaded.
+    function updateCertPanel(type) {
+        let mode = $('#' + type + '-cert').val();
+        $('.cert-panel[data-provider="' + type + '"]').each(function () {
+            $(this).toggleClass('active', $(this).data('mode') === mode);
+        });
+        // A remote opened again, or imported, has the line but no file name.
+        let ca = $('#' + type + '-ca-cert').val();
+        let $status = $('#' + type + '-ca-status');
+        if (ca && $status.text() === '') {
+            let count = ca.split(',').length;
+            $status.text(count === 1 ? 'A certificate is set.' : count + ' certificates are set.');
+        }
+        M.updateTextFields();
+    }
+
+    $('.cert-mode').on('change', function () {
+        updateCertPanel($(this).data('provider'));
+    });
+
+    $('.cert-choose').on('click', function (e) {
+        e.preventDefault();
+        $('#' + $(this).data('provider') + '-ca-file').val('').trigger('click');
+    });
+
+    $('.cert-file').on('change', function () {
+        let type = $(this).data('provider');
+        let file = this.files && this.files[0];
+        if (!file) return;
+        let reader = new FileReader();
+        reader.onload = function () {
+            let result = IniFile.caCertFromFile(new Uint8Array(reader.result));
+            let $status = $('#' + type + '-ca-status');
+            if (result.error) {
+                $status.addClass('fail').text(result.error);
+                return;
+            }
+            $('#' + type + '-ca-cert').val(result.value);
+            $status.removeClass('fail').text(file.name + (result.count > 1 ? ' — ' + result.count
+                + ' certificates' : ''));
+            updateCertPanel(type);
+        };
+        reader.readAsArrayBuffer(file);
+    });
+
+    // false when a field is marked, a string saying what to do, null when
+    // the certificate settings are fine.
+    function certProblem(type) {
+        let mode = $('#' + type + '-cert').val();
+        if (mode === 'key') {
+            let $key = $('#' + type + '-pinned-key');
+            $key.val($key.val().trim());
+            let problem = iniValueProblem($key.val()) || IniFile.pinnedKeyProblem($key.val());
+            setFieldError($key, problem);
+            return problem ? false : null;
+        }
+        if (mode === 'ca' && IniFile.caCertProblem($('#' + type + '-ca-cert').val()))
+            return 'Choose the CA certificate the server\'s was signed with, or pick another way to check it.';
+        return null;
+    }
+
+    function certEntries(type) {
+        let mode = $('#' + type + '-cert').val();
+        return [
+            ['VerifyTLS', mode === 'off' ? 'false' : ''],
+            ['PinnedKey', mode === 'key' ? $('#' + type + '-pinned-key').val() : ''],
+            ['CACert', mode === 'ca' ? $('#' + type + '-ca-cert').val() : '']
+        ];
+    }
+
     // One per type: validates the open form and returns the section's
     // entries, null when a field is marked, or a string saying what to do.
     const remoteForms = {
@@ -886,9 +1048,19 @@ $(function () {
             return [['AppKey', draft.auth.clientId], ['RefreshToken', draft.auth.refreshToken]];
         },
         googledrive: function () {
+            if (!googleExpert()) {
+                // 3DSync's own client: the token is all; the folders follow
+                // from step 2 (Folder.<name>=, see inifile.js).
+                if (!draft.auth) return 'Log in with Google Drive first.';
+                if (!draft.auth.shared) return 'This login used your own client. Log in with Google Drive again, '
+                    + 'or tick expert mode.';
+                return [['RefreshToken', draft.auth.refreshToken]];
+            }
             ['gdrive-client-id', 'gdrive-client-secret', 'gdrive-folder-id'].forEach(trimField);
             if (!checkFields(['gdrive-client-id', 'gdrive-client-secret', 'gdrive-folder-id'], [])) return null;
             if (!draft.auth) return 'Log in with Google Drive first.';
+            if (draft.auth.shared) return 'This login used 3DSync\'s own client. Log in with Google Drive again, '
+                + 'or untick expert mode.';
             if (draft.auth.clientId !== $('#gdrive-client-id').val() ||
                 draft.auth.clientSecret !== $('#gdrive-client-secret').val())
                 return 'The Client ID or Secret changed since the login. Log in with Google Drive again.';
@@ -917,6 +1089,8 @@ $(function () {
             ['ftp-host', 'ftp-port', 'ftp-user', 'ftp-path'].forEach(trimField);
             normalizeFtp();
             let ok = checkFields(['ftp-host', 'ftp-port', 'ftp-user', 'ftp-password', 'ftp-path'], ['ftp-host']);
+            let cert = certProblem('ftp');
+            if (cert === false) ok = false;
             let port = $('#ftp-port').val();
             if (port !== '' && !(/^\d+$/.test(port) && +port >= 1 && +port <= 65535)) {
                 setFieldError($('#ftp-port'), 'A number from 1 to 65535');
@@ -938,6 +1112,7 @@ $(function () {
                 ok = false;
             }
             if (!ok) return null;
+            if (cert) return cert;
             return entriesFrom([
                 ['Host', $('#ftp-host').val()],
                 ['Port', port],
@@ -945,25 +1120,26 @@ $(function () {
                 ['Password', $('#ftp-password').val()],
                 ['Path', $('#ftp-path').val()],
                 ['TLS', $('#ftp-tls').val()],
-                ['Mode', $('#ftp-mode').val()],
-                ['VerifyTLS', $('#ftp-insecure').prop('checked') ? 'false' : '']
-            ]);
+                ['Mode', $('#ftp-mode').val()]
+            ].concat(certEntries('ftp')));
         },
         webdav: function () {
             ['webdav-url', 'webdav-user'].forEach(trimField);
             normalizeWebdav();
             let ok = checkFields(['webdav-url', 'webdav-user', 'webdav-password'], ['webdav-url']);
+            let cert = certProblem('webdav');
+            if (cert === false) ok = false;
             if (ok && !/^https?:\/\/[^\/\s]+\//i.test($('#webdav-url').val())) {
                 setFieldError($('#webdav-url'), 'An http:// or https:// address');
                 ok = false;
             }
             if (!ok) return null;
+            if (cert) return cert;
             return entriesFrom([
                 ['Url', $('#webdav-url').val()],
                 ['User', $('#webdav-user').val()],
-                ['Password', $('#webdav-password').val()],
-                ['VerifyTLS', $('#webdav-insecure').prop('checked') ? 'false' : '']
-            ]);
+                ['Password', $('#webdav-password').val()]
+            ].concat(certEntries('webdav')));
         }
     };
 
@@ -1033,12 +1209,16 @@ $(function () {
         if (draft.auth.refreshToken === '')
             throw testError('unknown', 'The token is sealed on your 3DS, so it cannot be tested here. Log in '
                 + 'again to test it.');
-        let r = await postForm('https://oauth2.googleapis.com/token', {
-            grant_type: 'refresh_token',
-            refresh_token: draft.auth.refreshToken,
-            client_id: draft.auth.clientId,
-            client_secret: draft.auth.clientSecret
-        });
+        if (!!draft.auth.shared === googleExpert())
+            throw testError('fail', 'This login does not match the expert mode setting. Log in with Google Drive again.');
+        let r = draft.auth.shared
+            ? await postForm('/api/google/token', { grant_type: 'refresh_token', refresh_token: draft.auth.refreshToken })
+            : await postForm('https://oauth2.googleapis.com/token', {
+                grant_type: 'refresh_token',
+                refresh_token: draft.auth.refreshToken,
+                client_id: draft.auth.clientId,
+                client_secret: draft.auth.clientSecret
+            });
         if (!r.data.access_token) {
             let reason = {
                 invalid_grant: 'The login has expired or was revoked. Log in with Google Drive again.',
@@ -1052,6 +1232,21 @@ $(function () {
         if (!about.ok) throw testError('fail', 'Google Drive answered HTTP ' + about.status + '.');
         let user = (await about.json()).user;
         let who = 'Connected as ' + user.displayName + ' (' + user.emailAddress + ')';
+
+        if (draft.auth.shared) {
+            // Each folder chosen in step 2 must still be one 3DSync may use.
+            let chosen = draft.driveFolders || {};
+            let names = Object.keys(chosen);
+            for (let i = 0; i < names.length; i++) {
+                let f = await fetch('https://www.googleapis.com/drive/v3/files/' + encodeURIComponent(chosen[names[i]].id)
+                    + '?fields=name,trashed', auth);
+                if (!f.ok || (await f.json()).trashed)
+                    throw testError('fail', who + ', but the Drive folder chosen for "' + names[i] + '" is gone or '
+                        + 'no longer shared with 3DSync. Choose it again in the next step.');
+            }
+            return who + (names.length ? '; ' + names.length + ' chosen folder' + (names.length === 1 ? '' : 's')
+                + ' reachable.' : '.');
+        }
 
         let folderId = $('#gdrive-folder-id').val().trim();
         if (folderId) {
@@ -1191,6 +1386,12 @@ $(function () {
         });
     }
 
+    // The size only matters while the check is on.
+    function updateCompareUpTo() {
+        $('#compare-up-to').prop('disabled', !$('#compare-conflicts').prop('checked'));
+    }
+    $('#compare-conflicts').on('change', updateCompareUpTo);
+
     $('#file-filter').on('input', function () {
         $('#folder-filters input.folder-filter').attr('placeholder', $(this).val().trim() || 'all files');
     });
@@ -1221,6 +1422,10 @@ $(function () {
     function renderRouting() {
         let names = currentFolderNames();
         $('#routing-section').toggle(config.remotes.length > 1);
+        // Drive and Dropbox prove a copy is the same with a content hash.
+        $('#conflicts-section').toggle(config.remotes.some(function (r) {
+            return r.type === 'smb' || r.type === 'ftp' || r.type === 'webdav';
+        }));
         let $table = $('<table></table>');
         let $head = $('<tr></tr>').append($('<th>Folder</th>'));
         config.remotes.forEach(function (remote) {
@@ -1247,6 +1452,7 @@ $(function () {
                         if (this.checked) delete set[name.toLowerCase()];
                         else set[name.toLowerCase()] = true;
                         $('#routing-note').text('').removeClass('warn');
+                        renderDriveFolders();
                     });
                 $row.append($('<td></td>').append($('<label></label>').append($box, '<span></span>')));
             });
@@ -1256,6 +1462,195 @@ $(function () {
             $body.append($('<tr><td class="routing-empty">Choose a folder above first.</td></tr>'));
         $('#routing-table').empty().append($table.append($body));
         renderFolderFilters();
+        renderDriveFolders();
+    }
+
+    // --- Drive folders for 3DSync's own client (step 2) ---
+    // With drive.file, 3DSync sees only what the Picker hands it and what it
+    // creates itself.  Per folder and Drive remote: choose the Drive folder
+    // (its ID becomes Folder.<name>=), then select the files already in it,
+    // which a folder grant does not include.  The grants live at Google, per
+    // account and project, so nothing about the files goes into the file, and
+    // saves added later only need picking again, not a new 3DSync.ini.
+    const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+    function sharedDriveRemotes() {
+        return config.remotes.filter(function (r) {
+            return r.type === 'googledrive' && !r.fields['gdrive-expert-mode'];
+        });
+    }
+
+    function driveNote(text, warn) {
+        $('#drive-folders-note').text(text || '').toggleClass('warn', !!warn);
+    }
+
+    function renderDriveFolders() {
+        let remotes = sharedDriveRemotes();
+        let names = currentFolderNames();
+        $('#drive-folders-section').toggle(remotes.length > 0 && names.length > 0);
+        let $list = $('#drive-folders').empty();
+        // Named as soon as there is any other Drive remote, expert ones
+        // included, so it is clear which one the folders are for.
+        let named = config.remotes.filter(function (r) { return r.type === 'googledrive'; }).length > 1;
+        remotes.forEach(function (remote) {
+            if (named) $list.append($('<h5 class="white-text drive-folders-remote"></h5>').text(displayName(remote)));
+            let sealed = !remote.auth || remote.auth.refreshToken === '';
+            names.filter(function (name) { return syncsFolder(remote, name); }).forEach(function (name) {
+                let chosen = (remote.driveFolders || {})[name.toLowerCase()];
+                let $row = $('<div class="drive-folder-row white-text"></div>');
+                $row.append($('<span class="drive-folder-name"></span>').text(name));
+                $row.append($('<span class="drive-folder-detail"></span>').text(chosen
+                    ? 'Drive: ' + (chosen.title || 'folder ' + chosen.id)
+                    : 'Drive: My Drive/' + name + ', created by 3DSync'));
+                let $choose = $('<a href="#" class="btn-small blue darken-3"></a>')
+                    .text(chosen ? 'Change folder' : 'Choose folder')
+                    .on('click', function (e) {
+                        e.preventDefault();
+                        chooseDriveFolder(remote, name);
+                    });
+                let $buttons = $('<span class="drive-folder-buttons"></span>').append($choose);
+                if (chosen) {
+                    $buttons.append($('<a href="#" class="btn-small white blue-text text-darken-3"></a>')
+                        .text('Add saves').on('click', function (e) {
+                            e.preventDefault();
+                            pickDriveFiles(remote, name);
+                        }));
+                    $buttons.append($('<a href="#" class="btn-flat white-text" title="Let 3DSync create its own folder">'
+                        + '<i class="material-icons">close</i></a>')
+                        .attr('aria-label', 'Forget the Drive folder for ' + name)
+                        .on('click', function (e) {
+                            e.preventDefault();
+                            delete remote.driveFolders[name.toLowerCase()];
+                            renderDriveFolders();
+                            renderRemotes();
+                        }));
+                }
+                if (sealed) $buttons.children('.btn-small').addClass('disabled')
+                    .attr('title', 'The login is sealed on your 3DS: log in again in step 1 to choose folders');
+                $list.append($row.append($buttons));
+            });
+        });
+    }
+
+    // Google's Picker script, loaded the first time it is needed.
+    let pickerLoaded = null;
+
+    function loadPicker() {
+        if (!pickerLoaded) {
+            pickerLoaded = new Promise(function (resolve, reject) {
+                let script = document.createElement('script');
+                script.src = 'https://apis.google.com/js/api.js';
+                script.onload = function () {
+                    gapi.load('picker', { callback: resolve, onerror: function () { reject(new Error('picker')); } });
+                };
+                script.onerror = function () { reject(new Error('api.js')); };
+                document.head.appendChild(script);
+            }).catch(function (e) {
+                pickerLoaded = null;
+                throw e;
+            });
+        }
+        return pickerLoaded;
+    }
+
+    // An access token for a Drive remote of 3DSync's client, kept for most of
+    // its hour so a run of Picker windows needs one refresh.
+    const driveTokens = {}; // uid -> { token, until }
+
+    async function driveAccessToken(remote) {
+        let cached = driveTokens[remote.uid];
+        if (cached && cached.until > Date.now()) return cached.token;
+        let r = await postForm('/api/google/token', { grant_type: 'refresh_token', refresh_token: remote.auth.refreshToken });
+        if (!r.data.access_token) {
+            throw new Error(r.data.error === 'invalid_grant'
+                ? 'The Google login has expired or was revoked. Log in again in step 1.'
+                : 'Google refused the login (' + (r.data.error_description || r.data.error || 'HTTP ' + r.status) + ').');
+        }
+        driveTokens[remote.uid] = { token: r.data.access_token, until: Date.now() + ((r.data.expires_in || 3600) - 300) * 1000 };
+        return r.data.access_token;
+    }
+
+    // Shows a Picker with one view; resolves with the picked documents, or
+    // null when it is closed.
+    async function runPicker(remote, makeView, title, multiple) {
+        let shared = await googleShared;
+        if (!shared || !shared.pickerKey || !shared.appId)
+            throw new Error('Choosing Drive folders is not available here right now.');
+        let token = await driveAccessToken(remote);
+        await loadPicker();
+        return new Promise(function (resolve) {
+            let builder = new google.picker.PickerBuilder()
+                .addView(makeView())
+                .setOAuthToken(token)
+                .setDeveloperKey(shared.pickerKey)
+                // The project the grant is recorded for: what makes a picked
+                // item visible to 3DSync's client afterwards.
+                .setAppId(shared.appId)
+                .setTitle(title)
+                .setCallback(function (data) {
+                    if (data.action === google.picker.Action.PICKED) resolve(data.docs);
+                    else if (data.action === google.picker.Action.CANCEL) resolve(null);
+                });
+            if (multiple) builder.enableFeature(google.picker.Feature.MULTISELECT_ENABLED);
+            builder.build().setVisible(true);
+        });
+    }
+
+    async function chooseDriveFolder(remote, name) {
+        driveNote('');
+        try {
+            // Thumbnails are not part of drive.file, so the list mode.
+            let docs = await runPicker(remote, function () {
+                return new google.picker.DocsView(google.picker.ViewId.FOLDERS)
+                    .setIncludeFolders(true).setSelectFolderEnabled(true).setMimeTypes(FOLDER_MIME)
+                    .setMode(google.picker.DocsViewMode.LIST);
+            }, 'Drive folder for ' + name + ' — double-tap to open a folder, tap to choose it', false);
+            if (!docs || !docs.length) return;
+            remote.driveFolders = remote.driveFolders || {};
+            remote.driveFolders[name.toLowerCase()] = { id: docs[0].id, title: docs[0].name };
+            renderDriveFolders();
+            renderRemotes();
+            // A folder grant does not include what is already in it.
+            await pickDriveFiles(remote, name);
+        } catch (e) {
+            driveNote(e.message, true);
+        }
+    }
+
+    // Google's picker on a phone selects one file per window: a tap replaces
+    // the selection instead of adding to it, whatever MULTISELECT says.  So
+    // the window opens again after every pick until it is cancelled; on a
+    // computer, Ctrl- or Shift-click still picks several per round.
+    async function pickDriveFiles(remote, name) {
+        let chosen = (remote.driveFolders || {})[name.toLowerCase()];
+        if (!chosen) return;
+        let where = chosen.title || name;
+        let added = {};
+        let count = function () { return Object.keys(added).length; };
+        driveNote('');
+        try {
+            for (let round = 0; round < 500; round++) {
+                let title = count() === 0
+                    ? 'Select a save already in ' + where + ' — the window opens again for the next; Cancel when done'
+                    : 'Select the next save in ' + where + ' (' + count() + ' added) — Cancel when done';
+                let docs = await runPicker(remote, function () {
+                    return new google.picker.DocsView().setParent(chosen.id)
+                        .setIncludeFolders(true).setSelectFolderEnabled(false)
+                        .setMode(google.picker.DocsViewMode.LIST);
+                }, title, true);
+                if (!docs || !docs.length) break;
+                docs.forEach(function (d) { added[d.id] = true; });
+                driveNote(count() + ' file' + (count() === 1 ? '' : 's') + ' in ' + where + ' added so far.');
+            }
+            if (count())
+                driveNote(count() + ' file' + (count() === 1 ? '' : 's') + ' in ' + where + ' added: 3DSync syncs '
+                    + (count() === 1 ? 'it' : 'them') + ' from now on.');
+            else
+                driveNote('Nothing selected in ' + where + '. 3DSync sees only the files it creates there '
+                    + 'itself, until you add the others with Add saves.', true);
+        } catch (e) {
+            driveNote((count() ? count() + ' file' + (count() === 1 ? '' : 's') + ' added before this: ' : '') + e.message, true);
+        }
     }
 
     $('#paths-presets, #paths-custom').on('input change', 'input, select', renderRouting);
@@ -1418,9 +1813,18 @@ $(function () {
         if (filterProblem) error = true;
         renderRouting();
         if (folderFiltersProblem()) error = true;
+        // The 3DS takes a whole number of KB and nothing else.
+        let $compareUpTo = $('#compare-up-to');
+        $compareUpTo.val($compareUpTo.val().trim());
+        let compareProblem = /^\d*$/.test($compareUpTo.val()) ? null
+            : 'A whole number of KB, e.g. 4096; 0 for any size';
+        setFieldError($compareUpTo, compareProblem);
+        if (compareProblem) error = true;
         folders.forEach(function (f) { f.filter = (folderFilters[f.name.toLowerCase()] || '').trim(); });
         config.folders = folders;
         config.filter = $filter.val();
+        config.sync = { compare: $('#compare-conflicts').prop('checked'), compareUpTo: $compareUpTo.val(),
+            other: (config.sync && config.sync.other) || [] };
         let routing = error ? null : routingProblem();
         $('#routing-note').text(routing || '').toggleClass('warn', !!routing);
         if (routing) {
