@@ -458,6 +458,8 @@ bool componentsInit()
         printf("socInit failed.\n");
         result = false;
     }
+    else
+        frontend::connectHostLog();
 
     initStep("httpcInit", httpcInit(0));
     initStep("sslcInit", sslcInit(0));
@@ -468,6 +470,7 @@ void componentsExit()
 {
     sslcExit();
     httpcExit();
+    frontend::disconnectHostLog();
     socExit();
     acExit();
     pxiDevExit();

@@ -1,8 +1,13 @@
 #include "frontend.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/iosupport.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <3ds.h>
 
@@ -52,6 +57,41 @@ static TouchInput g_touch;
 // ---------------------------------------------------------------------------
 // stdout
 // ---------------------------------------------------------------------------
+// The 3dslink mirror, under g_logLock like the log.  libctru's own
+// link3dsStdio() would dup2 the socket over stdout and take it away from the
+// on-screen log, so the socket is fed from logWrite() instead.  It is
+// non-blocking: the UI thread takes g_logLock to draw, and a host that stops
+// reading must not freeze the screen.  What does not fit is dropped and
+// counted, and a dead connection is closed; both are reported by
+// disconnectHostLog(), as logWrite() cannot print.
+static int g_hostSock = -1;
+static size_t g_hostDropped;
+static int g_hostErrno;
+
+static void sendToHost(const char *ptr, size_t len)
+{
+    while (len > 0)
+    {
+        ssize_t n = send(g_hostSock, ptr, len, 0);
+        if (n > 0)
+        {
+            ptr += n;
+            len -= (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        {
+            g_hostDropped += len;
+            return;
+        }
+        g_hostErrno = n < 0 ? errno : 0;
+        g_hostDropped += len;
+        close(g_hostSock);
+        g_hostSock = -1;
+        return;
+    }
+}
+
 static ssize_t logWrite(struct _reent *r, void *fd, const char *ptr, size_t len)
 {
     (void)r;
@@ -59,8 +99,52 @@ static ssize_t logWrite(struct _reent *r, void *fd, const char *ptr, size_t len)
     LightLock_Lock(&g_logLock);
     g_log.append(ptr, len);
     debugLogAppend(ptr, len);
+    if (g_hostSock >= 0)
+        sendToHost(ptr, len);
     LightLock_Unlock(&g_logLock);
     return (ssize_t)len;
+}
+
+void connectHostLog()
+{
+    if (__3dslink_host.s_addr == 0)
+        return; // not started by 3dslink
+    int sock = link3dsConnectToHost(false, false);
+    if (sock < 0)
+    {
+        debugf("3dslink: no log server on the host (%d);\n"
+               "  start 3dslink with -s to receive the log\n",
+               sock);
+        return;
+    }
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0 || fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0)
+    {
+        // Blocking would let a stalled host freeze the screen: go without.
+        debugf("3dslink: cannot make the log socket non-blocking: %s\n",
+               strerror(errno));
+        close(sock);
+        return;
+    }
+    LightLock_Lock(&g_logLock);
+    g_hostSock = sock;
+    LightLock_Unlock(&g_logLock);
+    printf("Log mirrored to the 3dslink host.\n");
+}
+
+void disconnectHostLog()
+{
+    LightLock_Lock(&g_logLock);
+    int sock = g_hostSock;
+    g_hostSock = -1;
+    size_t dropped = g_hostDropped;
+    int err = g_hostErrno;
+    LightLock_Unlock(&g_logLock);
+    if (sock >= 0)
+        close(sock);
+    if (dropped > 0)
+        debugf("3dslink: %u bytes of the log did not reach the host%s%s\n",
+               (unsigned)dropped, err ? ": " : "", err ? strerror(err) : "");
 }
 
 static devoptab_t g_logDevoptab;
