@@ -64,12 +64,15 @@ RUN dkp-pacman -Sy --noconfirm \
     3ds-zlib \
     && dkp-pacman -Scc --noconfirm
 
-# Install runtime utilities used by Codespaces and the Makefile.
+# Install runtime utilities used by Codespaces and the Makefile.  smbclient
+# reads and writes the devcontainer's SMB test server (testinfra/), to set up
+# or check what a sync in Azahar did; curl's SMB is SMB1 only.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     git-lfs \
     gh \
     openssh-client \
+    smbclient \
     && git lfs install \
     && rm -rf /var/lib/apt/lists/*
 
