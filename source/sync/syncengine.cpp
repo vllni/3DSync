@@ -733,6 +733,15 @@ static bool listEntry(std::vector<Participant> &participants, const SyncEntry &e
         int unsafe = 0;
         for (auto it = p.files.begin(); it != p.files.end();)
         {
+            // A leftover's name (.3dstmp, .3dsbak) is never a save: on the 3DS
+            // it would read as one of 3DSync's own backups.  The providers
+            // skip them already; Drive and Dropbox never did.
+            if (isTransferLeftover(it->first))
+            {
+                debugf("%s: leftover %s skipped\n", p.label.c_str(), it->first.c_str());
+                it = p.files.erase(it);
+                continue;
+            }
             if (isSafeRelativePath(it->first))
             {
                 ++it;

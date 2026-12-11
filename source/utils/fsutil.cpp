@@ -10,7 +10,6 @@
 #include <sys/stat.h>
 #include <vector>
 
-const char *BACKUP_SUFFIX = ".3dsbak";
 
 static bool endsWith(const std::string &s, const char *suffix)
 {
@@ -69,6 +68,16 @@ bool replaceLocalFile(const std::string &tmpPath, const std::string &localPath)
     bool hadExisting = false;
     if (stat(localPath.c_str(), &st) == 0)
     {
+        // A backup next to its file is stale: the swap that made it finished
+        // but could not remove it.  FAT's rename() never overwrites, so left
+        // there it would fail this swap and every later one.
+        struct stat bak = {};
+        if (stat(bakPath.c_str(), &bak) == 0)
+        {
+            debugf("removing a stale %s\n", bakPath.c_str());
+            if (remove(bakPath.c_str()) != 0)
+                debugErrno("removing the stale backup", bakPath);
+        }
         hadExisting = (rename(localPath.c_str(), bakPath.c_str()) == 0);
         if (!hadExisting)
             debugErrno("parking the existing file as .3dsbak", localPath);
@@ -90,6 +99,17 @@ bool replaceLocalFile(const std::string &tmpPath, const std::string &localPath)
     if (hadExisting && remove(bakPath.c_str()) != 0)
         debugErrno("removing the backup", bakPath);
     return true;
+}
+
+// Whether one of names is a transfer into origName still in flight: the
+// <name>.3dstmp of a download, or a comparison copy <name>.compare<n>.3dstmp.
+static bool hasPendingTemp(const std::vector<std::string> &names, const std::string &origName)
+{
+    for (auto &n : names)
+        if (n.size() > origName.size() && n.compare(0, origName.size(), origName) == 0 &&
+            n[origName.size()] == '.' && isTempTransferName(n))
+            return true;
+    return false;
 }
 
 static void listInto(const std::string &base, const std::string &rel, bool recursive,
@@ -139,12 +159,23 @@ static void listInto(const std::string &base, const std::string &rel, bool recur
         }
         if (endsWith(name, BACKUP_SUFFIX))
         {
+            std::string origName = name.substr(0, name.size() - strlen(BACKUP_SUFFIX));
             std::string origRel = childRel.substr(0, childRel.size() - strlen(BACKUP_SUFFIX));
             std::string origPath = base + origRel;
             struct stat orig = {};
             if (stat(origPath.c_str(), &orig) == 0)
             {
                 debugf("skipping %s, a leftover backup\n", childPath.c_str());
+                continue;
+            }
+            // Only a swap cut off halfway is undone: its new version is still
+            // beside it as <name>.3dstmp (or <name>.compare<n>.3dstmp).  A
+            // backup alone is stale — its save was deleted since — and
+            // bringing it back would push an old version to every remote.
+            // Nor is a parked temp file ever a save.
+            if (isTempTransferName(origName) || !hasPendingTemp(names, origName))
+            {
+                debugf("skipping %s, a stale backup\n", childPath.c_str());
                 continue;
             }
             if (rename(childPath.c_str(), origPath.c_str()) != 0)
@@ -211,6 +242,17 @@ bool finishDownload(FILE *fp, const std::string &tmpPath, const std::string &loc
                    check.received, (long long)st.st_size);
         }
     }
+    if (!problem && check.expectedSize >= 0 && check.received >= 0 &&
+        check.received != check.expectedSize)
+    {
+        // Also what a file changed on the server since it was listed looks
+        // like; the next sync lists it again.
+        problem = "incomplete";
+        debugf("%s: %lld bytes received, the listing said %lld\n", tmpPath.c_str(),
+               check.received, check.expectedSize);
+    }
+    if (!problem && check.hashOf && check.expectedHash.empty())
+        debugf("%s: the remote gave no checksum to check\n", tmpPath.c_str());
 
     if (!problem && check.hashOf && !check.expectedHash.empty())
     {
@@ -228,7 +270,9 @@ bool finishDownload(FILE *fp, const std::string &tmpPath, const std::string &loc
     {
         printf(CONSOLE_RED "Download not saved (%s):\n" CONSOLE_RESET, problem);
         printf("  %s\n", localPath.c_str());
-        printf("  The file on the 3DS is unchanged.\n");
+        struct stat old = {};
+        if (stat(localPath.c_str(), &old) == 0)
+            printf("  The file on the 3DS is unchanged.\n");
         if (remove(tmpPath.c_str()) != 0)
             debugErrno("removing", tmpPath);
         return false;

@@ -130,7 +130,7 @@ void parseDropboxEntries(const std::string &response, const std::string &root,
             continue;
 
         // Skip our own interrupted transfers.
-        if (isTempTransferName(relPath))
+        if (isTransferLeftover(relPath))
             continue;
 
         RemoteFileInfo info;
